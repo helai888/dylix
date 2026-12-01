@@ -442,7 +442,7 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 }
 
 - (void)presentImporter {
-    NSArray<UTType *> *types = @[UTTypeFolder, UTTypeZIP, UTTypeArchive, UTTypeGZIPArchive];
+    NSArray<UTType *> *types = @[UTTypeFolder, UTTypeZIP, UTTypeArchive, [UTType typeWithIdentifier:@"public.gnu-zip-archive"]];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
