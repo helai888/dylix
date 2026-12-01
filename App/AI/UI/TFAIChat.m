@@ -899,7 +899,7 @@ if(self.running||self.loading){AIAlert(self,@"当前任务进行中",@"停止当
    self.pluginStripTap=@{@"plugin":plugin,@"item":item};
    NSString *fixed=[self pluginLocalized:item[@"text"]];
    if(fixed.length)self.pluginStripLabel.text=fixed;
-   NSDictionary *scope=[NSMutableDictionary new];
+   NSMutableDictionary *scope=[NSMutableDictionary new];
    if(self.session[@"id"])scope[@"sessionId"]=self.session[@"id"];
    __weak typeof(self) weak=self;
    void (^cancel)(void)=[[DXDshPluginHost sharedHost] startStripForPlugin:plugin stripID:item[@"id"] scope:scope emit:^(NSDictionary *value){
