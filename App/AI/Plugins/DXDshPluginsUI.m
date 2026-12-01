@@ -52,6 +52,68 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
     [controller presentViewController:alert animated:YES completion:nil];
 }
 
+@interface DXDshLinkDownloader : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, copy) void (^progress)(long long written, long long expected);
+@property (nonatomic, copy) void (^finished)(NSURL *file, NSString *failure);
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, assign) BOOL aborted;
+- (void)start:(NSURL *)url;
+- (void)cancel;
+@end
+
+@implementation DXDshLinkDownloader
+
+- (void)start:(NSURL *)url {
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+    config.timeoutIntervalForResource = 300;
+    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    [request setValue:@"Dylix" forHTTPHeaderField:@"User-Agent"];
+    [[self.session downloadTaskWithRequest:request] resume];
+}
+
+- (void)cancel {
+    self.aborted = YES;
+    [self.session invalidateAndCancel];
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didWriteData:(int64_t)written totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)expected {
+    if (total > 150 * 1024 * 1024) {
+        [task cancel];
+        return;
+    }
+    if (self.progress) self.progress(total, expected);
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location {
+    NSHTTPURLResponse *response = (NSHTTPURLResponse *)task.response;
+    if ([response isKindOfClass:NSHTTPURLResponse.class] && response.statusCode >= 400) {
+        if (self.finished) self.finished(nil, [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)response.statusCode]);
+        return;
+    }
+    NSURL *dest = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[@"DXDshDownload-" stringByAppendingString:NSUUID.UUID.UUIDString]]];
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager moveItemAtURL:location toURL:dest error:&error]) {
+        if (self.finished) self.finished(nil, error.localizedDescription ?: @"保存下载文件失败");
+        return;
+    }
+    if (self.finished) self.finished(dest, nil);
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (!error || self.aborted) return;
+    NSHTTPURLResponse *response = (NSHTTPURLResponse *)task.response;
+    if ([response isKindOfClass:NSHTTPURLResponse.class] && response.statusCode >= 400) return;
+    if (!self.finished) return;
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        self.finished(nil, @"文件太大（超过 150 MB），请改用插件子目录链接或 zip 直链");
+    } else {
+        self.finished(nil, error.localizedDescription ?: @"下载失败");
+    }
+}
+
+@end
+
 @interface DXDshPluginDetailController : UITableViewController
 @property (nonatomic, strong) DXDshPlugin *plugin;
 @property (nonatomic, copy) NSArray<NSString *> *sectionKinds;
@@ -264,6 +326,7 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 @end
 
 @interface DXDshPluginsViewController : UITableViewController <UIDocumentPickerDelegate>
+@property (nonatomic, strong) DXDshLinkDownloader *linkDownloader;
 @end
 
 @implementation DXDshPluginsViewController
@@ -297,7 +360,7 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 1) return 1;
+    if (section == 1) return 2;
     NSUInteger count = self.host.plugins.count;
     return count ? (NSInteger)count : 1;
 }
@@ -305,7 +368,7 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-        cell.textLabel.text = @"导入插件（文件夹或 zip）";
+        cell.textLabel.text = indexPath.row == 0 ? @"导入插件（文件夹、zip 或 tar.gz）" : @"从链接安装（GitHub / 直链）";
         cell.textLabel.textColor = DXBrandColor();
         return cell;
     }
@@ -349,7 +412,8 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 1) {
-        [self presentImporter];
+        if (indexPath.row == 0) [self presentImporter];
+        else [self presentLinkInstaller];
         return;
     }
     NSArray<DXDshPlugin *> *plugins = self.host.plugins;
@@ -378,7 +442,7 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
 }
 
 - (void)presentImporter {
-    NSArray<UTType *> *types = @[UTTypeFolder, UTTypeZIP, UTTypeArchive];
+    NSArray<UTType *> *types = @[UTTypeFolder, UTTypeZIP, UTTypeArchive, UTTypeGZIPArchive];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
@@ -471,6 +535,171 @@ static void DXDshPresentAlert(UIViewController *controller, NSString *title, NSS
     }
     if (directories == 1 && only && [fm fileExistsAtPath:[[only URLByAppendingPathComponent:@"package.json"] path]]) return only;
     return nil;
+}
+
+- (void)presentLinkInstaller {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"从链接安装" message:@"粘贴 GitHub 仓库链接（可带 /tree/分支/子目录），或 zip / tar.gz 直链" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://github.com/作者/仓库";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf installFromLinkText:alert.textFields.firstObject.text];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)installFromLinkText:(NSString *)text {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return;
+    if (![trimmed containsString:@"://"]) trimmed = [@"https://" stringByAppendingString:trimmed];
+    NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) {
+        DXDshPresentAlert(self, @"链接无效", @"没有解析出有效的网址");
+        return;
+    }
+    NSURL *downloadURL = nil;
+    NSString *subpath = nil;
+    NSString *path = url.path ?: @"";
+    NSString *ext = path.pathExtension.lowercaseString;
+    BOOL archive = [ext isEqualToString:@"zip"] || [ext isEqualToString:@"tgz"] || [path.lowercaseString hasSuffix:@".tar.gz"] || [ext isEqualToString:@"tar"];
+    if (archive) {
+        downloadURL = url;
+    } else if ([url.host.lowercaseString isEqualToString:@"github.com"]) {
+        NSMutableArray<NSString *> *clean = [NSMutableArray new];
+        for (NSString *part in [path componentsSeparatedByString:@"/"]) if (part.length) [clean addObject:part];
+        if (clean.count < 2) {
+            DXDshPresentAlert(self, @"链接不支持", @"GitHub 链接需要是 github.com/作者/仓库 的形式");
+            return;
+        }
+        NSString *owner = clean[0];
+        NSString *repo = clean[1];
+        if ([repo hasSuffix:@".git"]) repo = [repo substringToIndex:repo.length - 4];
+        NSString *ref = nil;
+        if (clean.count >= 4 && [clean[2] isEqualToString:@"tree"]) {
+            ref = clean[3];
+            if (clean.count > 4) subpath = [[clean subarrayWithRange:NSMakeRange(4, clean.count - 4)] componentsJoinedByString:@"/"];
+        }
+        NSString *endpoint = ref ? [NSString stringWithFormat:@"/repos/%@/%@/zipball/%@", owner, repo, [ref stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet]] : [NSString stringWithFormat:@"/repos/%@/%@/zipball", owner, repo];
+        downloadURL = [NSURL URLWithString:[@"https://api.github.com" stringByAppendingString:endpoint]];
+    }
+    if (!downloadURL) {
+        DXDshPresentAlert(self, @"链接不支持", @"只支持 GitHub 仓库链接和 zip / tar.gz 直链");
+        return;
+    }
+    [self downloadAndInstall:downloadURL subpath:subpath];
+}
+
+- (void)downloadAndInstall:(NSURL *)url subpath:(NSString *)subpath {
+    UIAlertController *progress = [UIAlertController alertControllerWithTitle:@"正在下载" message:@"…" preferredStyle:UIAlertControllerStyleAlert];
+    DXDshLinkDownloader *downloader = [DXDshLinkDownloader new];
+    self.linkDownloader = downloader;
+    __weak typeof(self) weakSelf = self;
+    [progress addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [downloader cancel];
+        weakSelf.linkDownloader = nil;
+    }]];
+    downloader.progress = ^(long long written, long long expected) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            progress.message = expected > 0 ? [NSString stringWithFormat:@"%.1f / %.1f MB", written / 1048576.0, expected / 1048576.0] : [NSString stringWithFormat:@"%.1f MB", written / 1048576.0];
+        });
+    };
+    downloader.finished = ^(NSURL *file, NSString *failure) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.linkDownloader = nil;
+            [progress dismissViewControllerAnimated:YES completion:^{
+                if (failure) {
+                    DXDshPresentAlert(weakSelf, @"安装失败", failure);
+                    return;
+                }
+                [weakSelf installDownloadedArchive:file subpath:subpath];
+            }];
+        });
+    };
+    [self presentViewController:progress animated:YES completion:^{
+        [downloader start:url];
+    }];
+}
+
+- (void)installDownloadedArchive:(NSURL *)file subpath:(NSString *)subpath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *tempRoot = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[@"DXDshImport-" stringByAppendingString:NSUUID.UUID.UUIDString]]];
+    NSURL *extracted = [tempRoot URLByAppendingPathComponent:@"extracted"];
+    NSError *error = nil;
+    if (![fm createDirectoryAtURL:tempRoot withIntermediateDirectories:YES attributes:nil error:&error]) {
+        [fm removeItemAtURL:file error:nil];
+        DXDshPresentAlert(self, @"安装失败", error.localizedDescription ?: @"无法创建临时目录");
+        return;
+    }
+    if (!TMCExtractArchive(file, extracted, nil, nil, nil, &error)) {
+        NSString *message = error.localizedDescription ?: @"下载的文件解压失败";
+        [fm removeItemAtURL:tempRoot error:nil];
+        [fm removeItemAtURL:file error:nil];
+        DXDshPresentAlert(self, @"安装失败", message);
+        return;
+    }
+    [fm removeItemAtURL:file error:nil];
+    NSURL *packageDir = [self packageDirectoryDeepIn:extracted subpath:subpath];
+    if (!packageDir) {
+        [fm removeItemAtURL:tempRoot error:nil];
+        DXDshPresentAlert(self, @"安装失败", @"下载内容里没有找到 DSH 插件（缺带 dshGo 清单的 package.json）");
+        return;
+    }
+    NSString *importedName = nil;
+    NSString *failure = [self importPluginFromURL:packageDir importedName:&importedName];
+    [fm removeItemAtURL:tempRoot error:nil];
+    if (failure) {
+        DXDshPresentAlert(self, @"安装失败", failure);
+    } else {
+        [self.host reload];
+        [self.tableView reloadData];
+        DXDshPresentAlert(self, @"安装完成", [NSString stringWithFormat:@"已安装「%@」", importedName ?: @""]);
+    }
+}
+
+- (NSURL *)packageDirectoryDeepIn:(NSURL *)root subpath:(NSString *)subpath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (subpath.length) {
+        NSArray<NSURL *> *children = [fm contentsOfDirectoryAtURL:root includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+        for (NSURL *child in children) {
+            NSNumber *isDirectory = nil;
+            [child getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil];
+            if (!isDirectory.boolValue) continue;
+            NSURL *candidate = [child URLByAppendingPathComponent:subpath];
+            if ([fm fileExistsAtPath:[[candidate URLByAppendingPathComponent:@"package.json"] path]]) return candidate;
+        }
+        NSURL *direct = [root URLByAppendingPathComponent:subpath];
+        if ([fm fileExistsAtPath:[[direct URLByAppendingPathComponent:@"package.json"] path]]) return direct;
+    }
+    NSURL *shallow = [self packageDirectoryIn:root];
+    if (shallow) return shallow;
+    NSMutableArray<NSURL *> *queue = [NSMutableArray arrayWithObject:root];
+    NSURL *best = nil;
+    NSUInteger bestDepth = NSUIntegerMax;
+    while (queue.count) {
+        NSURL *dir = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        NSUInteger depth = dir.pathComponents.count - root.pathComponents.count;
+        if (depth > 4) continue;
+        NSArray<NSURL *> *children = [fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+        for (NSURL *child in children) {
+            NSNumber *isDirectory = nil;
+            [child getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil];
+            if (!isDirectory.boolValue) continue;
+            [queue addObject:child];
+            NSData *data = [NSData dataWithContentsOfURL:[child URLByAppendingPathComponent:@"package.json"]];
+            NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if ([json isKindOfClass:NSDictionary.class] && [json[@"dshGo"] isKindOfClass:NSDictionary.class] && depth + 1 < bestDepth) {
+                best = child;
+                bestDepth = depth + 1;
+            }
+        }
+    }
+    return best;
 }
 
 @end
