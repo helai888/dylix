@@ -1,6 +1,7 @@
 #import "../Sandbox/TFAIISHRuntime.h"
 #import "../../GlassSupport.h"
 #import "../../DXTheme.h"
+#import "../Plugins/DXDshPlugin.h"
 #import "TFAIUsageUI.h"
 #import "../Agent/TFAIAgentUI.h"
 #import "../Providers/TFAIRegistry.h"
@@ -346,6 +347,14 @@ static NSMutableArray *AIPrepareDisplayRows(NSArray *snapshot){NSMutableArray *p
 - (void)loadSession:(NSDictionary *)session;
 @property(nonatomic,strong) NSLayoutConstraint *composerBottomConstraint;
 @property(nonatomic,copy) NSString *pendingChatControl;
+@property UIView *pluginBar;
+@property UILabel *pluginStripLabel;
+@property UIScrollView *pluginCapsuleScroll;
+@property UIStackView *pluginCapsuleStack;
+@property NSMutableArray *pluginStripCancels;
+@property NSDictionary *pluginStripTap;
+@property UILabel *pluginToastLabel;
+@property CGFloat pluginBarInset;
 @end
 static NSMutableDictionary<NSString *,TFAIChat *> *TFAIActiveChats(void){static NSMutableDictionary *chats;static dispatch_once_t once;dispatch_once(&once,^{chats=[NSMutableDictionary new];});return chats;}
 static NSMapTable<NSString *,TFAIChat *> *TFAIOpenChats(void){static NSMapTable *map;static dispatch_once_t once;dispatch_once(&once,^{map=[NSMapTable strongToWeakObjectsMapTable];});return map;}
@@ -385,6 +394,7 @@ static NSString *TFAIChatKey(NSString *root,NSString *project,NSString *session)
  [self.table.topAnchor constraintEqualToAnchor:floatingComposer?self.view.topAnchor:self.view.safeAreaLayoutGuide.topAnchor],[self.table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],[self.table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],[self.table.bottomAnchor constraintEqualToAnchor:floatingComposer?self.view.bottomAnchor:self.composer.topAnchor constant:floatingComposer?0:-3]]];
 
  self.bottom=[self button:@"arrow.down.circle.fill" label:@"回到最新消息" action:@selector(jumpBottom)];DXApplyPillStyle(self.bottom);self.bottom.hidden=YES;self.bottom.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:self.bottom];[NSLayoutConstraint activateConstraints:@[[self.bottom.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-18],[self.bottom.bottomAnchor constraintEqualToAnchor:self.composer.topAnchor constant:-12]]];
+ [self setupPluginBar];
  __weak typeof(self) weak=self;
  self.runtime.event=^(NSDictionary *event){[weak handleEvent:event];};
  self.runtime.approval=^(NSDictionary *plan,void(^decision)(BOOL,NSArray *)){TFAIChat *v=weak;if(!v||!v.running){decision(NO,nil);return;}[v.view endEditing:YES];v.session[@"state"]=@"waitingApproval";NSMutableDictionary *record=[v process:plan[@"request"][@"id"] name:plan[@"request"][@"name"]];record[@"status"]=@"waitingApproval";record[@"summary"]=plan[@"summary"]?:@"";record[@"arguments"]=plan[@"request"][@"arguments"]?:@{};[v rebuildDisplay];[v persist];UIViewController *approval=TFAIApprovalController(plan,^(BOOL approved,NSArray *indexes){v.approvalController=nil;record[@"status"]=approved?@"approved":@"denied";[v rebuildDisplay];decision(approved,indexes);});TMCNavigationController *nav=[[TMCNavigationController alloc]initWithRootViewController:approval];nav.modalPresentationStyle=UIModalPresentationPageSheet;nav.sheetPresentationController.detents=@[UISheetPresentationControllerDetent.largeDetent];nav.modalInPresentation=YES;v.approvalController=nav;void (^show)(void)=^{TFAIChat *visible=weak;if(visible&&visible.running&&visible.approvalController==nav)[visible presentViewController:nav animated:YES completion:nil];};if(v.viewIfLoaded.window&&UIApplication.sharedApplication.applicationState==UIApplicationStateActive)show();else {v.pendingApproval=show;v.status.text=@"等待批准 · 返回会话后可审核操作";}};
@@ -405,7 +415,7 @@ static NSString *TFAIChatKey(NSString *root,NSString *project,NSString *session)
  self.loading=YES;self.send.enabled=NO;self.status.text=@"正在恢复会话…";NSString *project=self.projectID;dispatch_async(AIPersistenceQueue(),^{NSDictionary *record=weak.configuredSession;if(record[@"id"]){record=[TFAISessions loadSession:record[@"id"] project:project]?:record;}else{NSArray *summaries=[TFAISessions summaries:project];record=summaries.count?[TFAISessions loadSession:summaries.firstObject[@"id"] project:project]:[TFAISessions create:project title:@"新会话"];} dispatch_async(dispatch_get_main_queue(),^{weak.loading=NO;weak.send.enabled=YES;[weak loadSession:record];});});[self updateManifest];
 }
 - (void)dealloc{[self.switchTransport cancel];[self.renderTimer invalidate];[NSNotificationCenter.defaultCenter removeObserver:self];}
-- (void)viewWillAppear:(BOOL)animated{[super viewWillAppear:animated];[self refreshRemoteSession];if(self.isViewLoaded){if(!self.input.isFirstResponder)self.composerBottomConstraint.constant=-5;for(NSDictionary *m in self.messages)if(self.revealedLengths[m[@"messageID"]?:@""])self.revealedLengths[m[@"messageID"]]=@([m[@"content"] length]);[self updateControls];self.dirtyRender=NO;[self rebuildDisplay];}}
+- (void)viewWillAppear:(BOOL)animated{[super viewWillAppear:animated];[self refreshRemoteSession];[self refreshPluginBar];if(self.isViewLoaded){if(!self.input.isFirstResponder)self.composerBottomConstraint.constant=-5;for(NSDictionary *m in self.messages)if(self.revealedLengths[m[@"messageID"]?:@""])self.revealedLengths[m[@"messageID"]]=@([m[@"content"] length]);[self updateControls];self.dirtyRender=NO;[self rebuildDisplay];}}
 - (void)viewDidAppear:(BOOL)animated{[super viewDidAppear:animated];if(self.pendingApproval){void (^show)(void)=self.pendingApproval;self.pendingApproval=nil;show();}[self performPendingChatControl];}
 - (void)viewWillDisappear:(BOOL)animated{[super viewWillDisappear:animated];self.selectingText=NO;[self.view endEditing:YES];[self persist];}
 - (void)background{[self.view endEditing:YES];self.composerBottomConstraint.constant=-5;[self persist];}
@@ -460,7 +470,7 @@ static NSString *TFAIChatKey(NSString *root,NSString *project,NSString *session)
  self.selectedConnection=nil;for(NSDictionary *c in TFAIAvailableModels())if([c[@"id"] isEqual:session[@"connectionID"]]&&[c[@"model"] isEqual:session[@"modelID"]])self.selectedConnection=c;
  if(!self.selectedConnection)self.selectedConnection=[TFAIConnections effectiveForProject:self.standalone?nil:self.projectID];
  [self refreshThinkingOverride];if([self.runtime respondsToSelector:@selector(setNextConnection:)])[(id<TFAIRuntimeV2>)self.runtime setNextConnection:self.selectedConnection];if([self.runtime respondsToSelector:@selector(setInteractionMode:)])[(id<TFAIRuntimeV2>)self.runtime setInteractionMode:self.interactionMode];
- self.input.text=session[@"draft"]?:@"";if([session[@"pendingAttachments"] isKindOfClass:NSArray.class])for(NSDictionary *entry in session[@"pendingAttachments"])if(![self.attachments containsObject:entry])[self.attachments addObject:entry];self.followBottom=session[@"followBottom"]?[session[@"followBottom"] boolValue]:YES;self.savedScroll=[session[@"scrollY"] doubleValue];self.restoringScroll=!self.followBottom;self.assistantIndex=NSNotFound;self.title=@"";self.status.text=session[@"notice"]?:@"";[self updateControls];[self updateManifest];[self rebuildDisplay];[self updateSend];
+ self.input.text=session[@"draft"]?:@"";if([session[@"pendingAttachments"] isKindOfClass:NSArray.class])for(NSDictionary *entry in session[@"pendingAttachments"])if(![self.attachments containsObject:entry])[self.attachments addObject:entry];self.followBottom=session[@"followBottom"]?[session[@"followBottom"] boolValue]:YES;self.savedScroll=[session[@"scrollY"] doubleValue];self.restoringScroll=!self.followBottom;self.assistantIndex=NSNotFound;self.title=@"";self.status.text=session[@"notice"]?:@"";[self updateControls];[self updateManifest];[self rebuildDisplay];[self updateSend];[self refreshPluginBar];
 }
 - (void)remoteSessionChanged:(NSNotification *)note {
  if(self.running||self.loading||![note.userInfo[@"sessionID"] isEqual:self.session[@"id"]]||![note.userInfo[@"projectID"] isEqual:self.projectID])return;
@@ -632,7 +642,7 @@ static NSString *TFAIChatKey(NSString *root,NSString *project,NSString *session)
 }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s{return self.displayed.count;}
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i{TFAIMessageCell *cell=[t dequeueReusableCellWithIdentifier:@"message" forIndexPath:i];[cell configure:self.displayed[i.row]];__weak typeof(self) selectionOwner=self;cell.selectionChanged=^(BOOL selected){selectionOwner.selectingText=selected;if(!selected)selectionOwner.dirtyRender=YES;};__weak typeof(self) weak=self;NSString *foldID=self.displayed[i.row][@"foldID"];cell.toggleFold=^{[weak toggleFoldID:foldID];};cell.displayPreferencesChanged=^{[weak rebuildDisplay];};cell.shareExport=^(NSString *job){NSURL *url=TFAIClassDumpExportURL(job);if(!url){AIAlert(weak,@"导出文件已不存在",@"请让 AI 重新执行头文件导出。");return;}UIActivityViewController *share=[[UIActivityViewController alloc]initWithActivityItems:@[url] applicationActivities:nil];share.popoverPresentationController.sourceView=weak.view;share.popoverPresentationController.sourceRect=CGRectMake(weak.view.bounds.size.width/2,weak.view.bounds.size.height-80,1,1);[weak presentViewController:share animated:YES completion:nil];};cell.previewSent=^(NSDictionary *item){[weak.navigationController pushViewController:TFAISentAttachmentPreview(item) animated:YES];};cell.openFile=^(NSString *path,NSUInteger line){if(weak.openFile)weak.openFile(path,line);};cell.showCode=^(NSString *source,NSString *language){UIViewController *v=[UIViewController new];v.title=[language.uppercaseString stringByAppendingString:@" · 左右滑动查看"];v.view.backgroundColor=DXBackgroundColor();UITextView *text=[[UITextView alloc]initWithFrame:v.view.bounds];text.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;text.editable=NO;text.text=source;text.font=[UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];text.textContainer.widthTracksTextView=NO;CGFloat width=320;for(NSString *line in [source componentsSeparatedByString:@"\n"])width=MAX(width,[line sizeWithAttributes:@{NSFontAttributeName:text.font}].width+40);text.textContainer.size=CGSizeMake(MIN(width,100000),CGFLOAT_MAX);text.alwaysBounceHorizontal=YES;[v.view addSubview:text];v.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]initWithPrimaryAction:[UIAction actionWithTitle:@"复制代码" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a){UIPasteboard.generalPasteboard.string=source;}]];[weak.navigationController pushViewController:v animated:YES];};return cell;}
-- (UIContextMenuConfiguration *)tableView:(UITableView *)t contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)i point:(CGPoint)p{NSDictionary *m=self.displayed[i.row];return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *actions){NSMutableArray *items=[NSMutableArray arrayWithObject:[UIAction actionWithTitle:@"复制消息" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a){UIPasteboard.generalPasteboard.string=TFAIMessageVisibleText(m);}]];if([m[@"role"] isEqual:@"user"]&&!self.running&&!self.loading)[items addObject:[UIAction actionWithTitle:@"编辑并重新发送" image:[UIImage systemImageNamed:@"square.and.pencil"] identifier:nil handler:^(UIAction *a){[self editMessage:m];}]];if(m[@"foldID"])[items addObject:[UIAction actionWithTitle:@"查看完整结果" image:[UIImage systemImageNamed:@"doc.text.magnifyingglass"] identifier:nil handler:^(UIAction *a){UIViewController *v=[UIViewController new];v.title=@"执行结果";UITextView *text=[[UITextView alloc]initWithFrame:v.view.bounds];text.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;text.editable=NO;text.text=m[@"content"];text.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];[v.view addSubview:text];[self.navigationController pushViewController:v animated:YES];}]];return [UIMenu menuWithTitle:@"" children:items];}];}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)t contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)i point:(CGPoint)p{NSDictionary *m=self.displayed[i.row];return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *actions){NSMutableArray *items=[NSMutableArray arrayWithObject:[UIAction actionWithTitle:@"复制消息" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a){UIPasteboard.generalPasteboard.string=TFAIMessageVisibleText(m);}]];if([m[@"role"] isEqual:@"user"]&&!self.running&&!self.loading)[items addObject:[UIAction actionWithTitle:@"编辑并重新发送" image:[UIImage systemImageNamed:@"square.and.pencil"] identifier:nil handler:^(UIAction *a){[self editMessage:m];}]];if(m[@"foldID"])[items addObject:[UIAction actionWithTitle:@"查看完整结果" image:[UIImage systemImageNamed:@"doc.text.magnifyingglass"] identifier:nil handler:^(UIAction *a){UIViewController *v=[UIViewController new];v.title=@"执行结果";UITextView *text=[[UITextView alloc]initWithFrame:v.view.bounds];text.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;text.editable=NO;text.text=m[@"content"];text.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];[v.view addSubview:text];[self.navigationController pushViewController:v animated:YES];}]];if([m[@"role"] isEqual:@"assistant"]){for(DXDshPlugin *plugin in [DXDshPluginHost sharedHost].enabledPlugins){for(NSDictionary *pitem in [plugin itemsForSurface:@"message.actions"]){__weak typeof(self) weak=self;[items addObject:[UIAction actionWithTitle:[self pluginLocalized:pitem[@"label"]]?:plugin.name image:[UIImage systemImageNamed:[self pluginSymbol:pitem[@"icon"]?:plugin.iconName]?:@"puzzlepiece.extension"] identifier:nil handler:^(UIAction *a){[weak pluginMessageActionTapped:plugin item:pitem message:m];}]];}}}return [UIMenu menuWithTitle:@"" children:items];}];}
 - (void)editMessage:(NSDictionary *)message{
  NSString *mid=message[@"messageID"];if(!mid.length)return;UIViewController *editor=[UIViewController new];editor.title=@"编辑消息";editor.view.backgroundColor=DXBackgroundColor();UITextView *text=[UITextView new];text.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody];text.translatesAutoresizingMaskIntoConstraints=NO;NSString *payload=TFAIMessageUserPayload(message);text.text=TFAIMessageVisibleText(message);[editor.view addSubview:text];[NSLayoutConstraint activateConstraints:@[[text.topAnchor constraintEqualToAnchor:editor.view.safeAreaLayoutGuide.topAnchor constant:12],[text.leadingAnchor constraintEqualToAnchor:editor.view.leadingAnchor constant:12],[text.trailingAnchor constraintEqualToAnchor:editor.view.trailingAnchor constant:-12],[text.bottomAnchor constraintEqualToAnchor:editor.view.keyboardLayoutGuide.topAnchor constant:-12]]];
  __weak typeof(self) weak=self;__weak UIViewController *weakEditor=editor;editor.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc]initWithPrimaryAction:[UIAction actionWithTitle:@"取消" image:nil identifier:nil handler:^(UIAction *a){[weakEditor dismissViewControllerAnimated:YES completion:nil];}]];editor.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]initWithPrimaryAction:[UIAction actionWithTitle:@"重新发送" image:nil identifier:nil handler:^(UIAction *a){UIViewController *editor=weakEditor;TFAIChat *s=weak;NSString *value=[text.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];if(!s||s.running||s.loading||(!value.length&&![message[@"attachments"] count]&&![message[@"images"] count]))return;NSUInteger index=[s.messages indexOfObjectPassingTest:^BOOL(NSDictionary *m,NSUInteger i,BOOL *stop){return [m[@"messageID"] isEqual:mid];}];if(index==NSNotFound)return;
@@ -818,6 +828,211 @@ if(self.running||self.loading){AIAlert(self,@"当前任务进行中",@"停止当
 - (void)importPickedAttachmentURLs:(NSArray<NSURL *> *)urls{[self importPickedAttachmentURLs:urls completion:nil];}
 - (void)importPickedAttachmentURLs:(NSArray<NSURL *> *)urls completion:(void(^)(void))finished{for(NSURL *url in urls)if([@[@"zip",@"7z",@"rar",@"tar",@"gz"] containsObject:url.pathExtension.lowercaseString]){if(urls.count!=1){AIAlert(self,@"请单独选择压缩包",@"压缩包会在本机解压为只读目录附件，其他文件可另行添加。");if(finished)finished();return;}[self importArchiveURL:url password:nil completion:finished];return;}self.status.text=@"正在准备所选文件或目录授权…";BOOL hasIPA=NO;for(NSURL *url in urls)if([url.pathExtension.lowercaseString isEqual:@"ipa"])hasIPA=YES;if(hasIPA){if(urls.count!=1){AIAlert(self,@"请单独选择 IPA",@"大型 IPA 作为本机工具附件导入，图片和其他文件可另行添加。");if(finished)finished();return;}self.loading=YES;[self updateSend];dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{NSError *error=nil;NSDictionary *entry=TFAIClassDumpStage(urls.firstObject,&error);dispatch_async(dispatch_get_main_queue(),^{self.loading=NO;if(entry){[self.attachments addObject:entry];[self updateManifest];[self persist];self.status.text=@"IPA 已保存本机 · 发送后由 AI 执行导出";}else {AIAlert(self,@"IPA 导入失败",error.localizedDescription);self.status.text=@"未添加 IPA";}[self updateSend];if(finished)finished();});});return;}self.loading=YES;[self updateSend];TFAIImportAttachmentURLs(urls,^(NSArray *entries,NSError *error){self.loading=NO;[self updateSend];if(error){AIAlert(self,@"附件导入结果",error.localizedDescription);}if(entries.count){[self.attachments addObjectsFromArray:entries];[self updateManifest];[self persist];}BOOL hasDirectory=NO;for(NSDictionary *entry in entries)if(entry[@"directoryGrant"])hasDirectory=YES;self.status.text=hasDirectory?@"目录已授权 · 未复制或上传文件":entries.count?@"已导入本机 · 发送后按需提供给模型":@"未添加附件";if(finished)finished();});}
 
+- (NSString *)pluginLocalized:(id)value {
+ if([value isKindOfClass:NSString.class])return value;
+ if([value isKindOfClass:NSDictionary.class]){NSString *lang=NSLocale.preferredLanguages.firstObject;NSString *key=[lang hasPrefix:@"zh"]?@"zh":@"en";NSString *text=value[key];if(![text isKindOfClass:NSString.class])for(id v in ((NSDictionary *)value).allValues)if([v isKindOfClass:NSString.class]){text=v;break;}return text;}
+ return nil;
+}
+- (NSString *)pluginSymbol:(NSString *)icon {
+ static NSDictionary *map;static dispatch_once_t once;dispatch_once(&once,^{map=@{@"bolt":@"bolt.fill",@"star":@"star.fill",@"sparkle":@"sparkles",@"heart":@"heart.fill",@"flag":@"flag.fill",@"bookmark":@"bookmark.fill",@"pin":@"pin.fill",@"bell":@"bell.fill",@"clock":@"clock.fill",@"calendar":@"calendar",@"todo":@"checklist",@"note":@"note.text",@"document":@"doc.fill",@"folder":@"folder.fill",@"search":@"magnifyingglass",@"code":@"chevron.left.forwardslash.chevron.right",@"terminal":@"terminal.fill",@"globe":@"globe",@"chart":@"chart.bar.fill",@"lightbulb":@"lightbulb.fill",@"book":@"book.fill",@"puzzle":@"puzzlepiece.extension.fill",@"robot":@"cpu.fill",@"chat":@"bubble.left.and.bubble.right.fill",@"mail":@"envelope.fill",@"translate":@"character.bubble.fill",@"image":@"photo.fill",@"camera":@"camera.fill",@"mic":@"mic.fill",@"link":@"link",@"summary":@"list.bullet.rectangle.fill",@"wrench":@"wrench.fill",@"bug":@"ladybug.fill",@"travel":@"airplane",@"school":@"graduationcap.fill",@"home":@"house.fill",@"play":@"play.fill",@"refresh":@"arrow.clockwise",@"archive":@"archivebox.fill",@"team":@"person.3.fill",@"wallet":@"wallet.pass.fill",@"palette":@"paintpalette.fill",@"coin":@"dollarsign.circle.fill",@"money":@"banknote.fill",@"speaker":@"speaker.wave.2.fill",@"read":@"book.pages.fill",@"copy":@"doc.on.doc.fill",@"quote":@"quote.bubble.fill",@"share":@"square.and.arrow.up",@"edit":@"pencil",@"write":@"square.and.pencil",@"save":@"square.and.arrow.down",@"paste":@"clipboard.fill",@"add":@"plus.circle.fill",@"remove":@"minus.circle.fill",@"delete":@"trash.fill",@"clear":@"xmark.circle.fill",@"fork":@"arrow.triangle.branch",@"regenerate":@"arrow.counterclockwise",@"reply":@"arrowshape.turn.up.left.fill",@"select-text":@"text.cursor",@"qr":@"qrcode",@"download":@"arrow.down.circle.fill",@"downloads":@"arrow.down.circle.fill",@"external":@"arrow.up.forward.app.fill",@"info":@"info.circle.fill",@"warning":@"exclamationmark.triangle.fill",@"check":@"checkmark.circle.fill",@"done":@"checkmark.circle.fill",@"success":@"checkmark.circle.fill",@"error":@"xmark.octagon.fill",@"question":@"questionmark.circle.fill",@"pending":@"clock.fill",@"running":@"play.circle.fill",@"tip":@"lightbulb.fill",@"list":@"list.bullet",@"table":@"tablecells.fill",@"panel":@"rectangle.split.2x1.fill",@"sidebar":@"sidebar.left",@"menu":@"line.3.horizontal",@"more":@"ellipsis.circle.fill",@"expand":@"arrow.up.left.and.arrow.down.right",@"collapse":@"arrow.down.right.and.arrow.up.left",@"file":@"doc.fill",@"folder-open":@"folder.fill",@"workspace":@"rectangle.stack.fill",@"storage":@"internaldrive.fill",@"pdf":@"doc.richtext.fill",@"zip":@"archivebox.fill",@"slides":@"rectangle.on.rectangle.fill",@"article":@"doc.text.fill",@"text":@"text.alignleft",@"diff":@"plusminus.circle.fill",@"gallery":@"photo.on.rectangle.fill",@"audio":@"waveform",@"music":@"music.note",@"video":@"video.fill",@"video-file":@"film.fill",@"play-video":@"play.rectangle.fill",@"pause":@"pause.fill",@"stop":@"stop.fill",@"replay":@"gobackward",@"generate-image":@"photo.badge.plus.fill",@"generate-video":@"video.badge.plus.fill",@"diagram":@"chart.bar.doc.horizontal.fill",@"plugin":@"puzzlepiece.extension.fill",@"bot":@"cpu.fill",@"agent":@"person.crop.square.fill",@"skill":@"wand.and.stars",@"model":@"cube.fill",@"tool":@"hammer.fill",@"workflow":@"arrow.triangle.2.circlepath",@"goal":@"target",@"plan":@"list.clipboard.fill",@"job":@"briefcase.fill",@"automation":@"gearshape.2.fill",@"command":@"command",@"trajectory":@"point.3.connected.trianglepath.dotted",@"web":@"globe",@"web-search":@"magnifyingglass.circle.fill",@"browser":@"safari.fill",@"history":@"clock.arrow.circlepath",@"time":@"clock.fill",@"today":@"calendar.circle.fill",@"timezone":@"globe.americas.fill",@"schedule":@"calendar.badge.clock",@"repeat":@"repeat",@"reminder":@"bell.badge.fill",@"user":@"person.fill",@"account":@"person.crop.circle.fill",@"group":@"person.2.fill",@"chats":@"bubble.left.and.bubble.right.fill",@"mention":@"at",@"invite":@"person.badge.plus.fill",@"announcement":@"megaphone.fill",@"reaction":@"face.smiling.fill",@"poll":@"chart.bar.fill",@"notification":@"bell.fill",@"send":@"paperplane.fill",@"community":@"person.3.fill",@"forum":@"bubble.left.and.exclamationmark.bubble.right.fill",@"feedback":@"bubble.left.and.bubble.right.fill",@"wechat":@"message.fill",@"qq":@"message.fill",@"telegram":@"paperplane.fill",@"discord":@"gamecontroller.fill",@"phone":@"iphone",@"computer":@"desktopcomputer",@"cloud":@"cloud.fill",@"server":@"server.rack",@"power":@"power",@"restart":@"arrow.clockwise.circle.fill",@"retry":@"arrow.counterclockwise.circle.fill",@"theme":@"paintbrush.fill",@"color":@"paintpalette.fill",@"text-size":@"textformat.size",@"pet":@"pawprint.fill",@"featured":@"star.circle.fill",@"badge":@"rosette",@"favorite":@"heart.fill",@"settings":@"gearshape.fill"};});
+ NSString *symbol=icon?map[icon]:nil;
+ return symbol?:@"puzzlepiece.extension";
+}
+- (void)setupPluginBar {
+ self.pluginStripCancels=[NSMutableArray new];
+ self.pluginBar=[UIView new];self.pluginBar.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:self.pluginBar];
+ self.pluginStripLabel=[UILabel new];self.pluginStripLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];self.pluginStripLabel.textColor=DXSecondaryLabelColor();self.pluginStripLabel.lineBreakMode=NSLineBreakByTruncatingTail;self.pluginStripLabel.userInteractionEnabled=YES;[self.pluginStripLabel addGestureRecognizer:[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(pluginStripTapped)]];
+ self.pluginCapsuleScroll=[UIScrollView new];self.pluginCapsuleScroll.showsHorizontalScrollIndicator=NO;self.pluginCapsuleScroll.translatesAutoresizingMaskIntoConstraints=NO;
+ self.pluginCapsuleStack=[[UIStackView alloc]init];self.pluginCapsuleStack.axis=UILayoutConstraintAxisHorizontal;self.pluginCapsuleStack.spacing=6;self.pluginCapsuleStack.alignment=UIStackViewAlignmentCenter;self.pluginCapsuleStack.translatesAutoresizingMaskIntoConstraints=NO;
+ [self.pluginCapsuleScroll addSubview:self.pluginCapsuleStack];
+ UIStackView *barStack=[[UIStackView alloc]initWithArrangedSubviews:@[self.pluginStripLabel,self.pluginCapsuleScroll]];barStack.axis=UILayoutConstraintAxisVertical;barStack.spacing=4;barStack.translatesAutoresizingMaskIntoConstraints=NO;[self.pluginBar addSubview:barStack];
+ [NSLayoutConstraint activateConstraints:@[
+  [self.pluginBar.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:8],
+  [self.pluginBar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8],
+  [self.pluginBar.bottomAnchor constraintEqualToAnchor:self.composer.topAnchor constant:-4],
+  [barStack.topAnchor constraintEqualToAnchor:self.pluginBar.topAnchor],
+  [barStack.bottomAnchor constraintEqualToAnchor:self.pluginBar.bottomAnchor],
+  [barStack.leadingAnchor constraintEqualToAnchor:self.pluginBar.leadingAnchor],
+  [barStack.trailingAnchor constraintEqualToAnchor:self.pluginBar.trailingAnchor],
+  [self.pluginCapsuleScroll.heightAnchor constraintEqualToConstant:32],
+  [self.pluginCapsuleStack.topAnchor constraintEqualToAnchor:self.pluginCapsuleScroll.contentLayoutGuide.topAnchor],
+  [self.pluginCapsuleStack.bottomAnchor constraintEqualToAnchor:self.pluginCapsuleScroll.contentLayoutGuide.bottomAnchor],
+  [self.pluginCapsuleStack.leadingAnchor constraintEqualToAnchor:self.pluginCapsuleScroll.contentLayoutGuide.leadingAnchor constant:2],
+  [self.pluginCapsuleStack.trailingAnchor constraintEqualToAnchor:self.pluginCapsuleScroll.contentLayoutGuide.trailingAnchor constant:-2],
+  [self.pluginCapsuleStack.heightAnchor constraintEqualToAnchor:self.pluginCapsuleScroll.frameLayoutGuide.heightAnchor]]];
+ self.pluginBar.hidden=YES;
+ [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(pluginsChanged:) name:DXDshPluginsDidChangeNotification object:nil];
+ [[DXDshPluginHost sharedHost] reload];
+ [self refreshPluginBar];
+}
+- (void)pluginsChanged:(NSNotification *)note {[self refreshPluginBar];}
+- (void)refreshPluginBar {
+ if(!self.pluginCapsuleStack)return;
+ for(void (^cancel)(void) in [self.pluginStripCancels copy])cancel();
+ [self.pluginStripCancels removeAllObjects];
+ self.pluginStripTap=nil;
+ for(UIView *v in [self.pluginCapsuleStack.arrangedSubviews copy]){[self.pluginCapsuleStack removeArrangedSubview:v];[v removeFromSuperview];}
+ self.pluginStripLabel.text=nil;
+ NSUInteger total=0;
+ for(DXDshPlugin *plugin in [DXDshPluginHost sharedHost].enabledPlugins){
+  for(NSDictionary *item in [plugin itemsForSurface:@"composer.actions"]){
+   if(total>=8)break;
+   total++;
+   UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+   UIButtonConfiguration *cfg=[UIButtonConfiguration filledButtonConfiguration];
+   cfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+   cfg.baseBackgroundColor=DXSurfaceColor();
+   cfg.baseForegroundColor=DXLabelColor();
+   cfg.title=[self pluginLocalized:item[@"label"]]?:plugin.name;
+   cfg.image=[UIImage systemImageNamed:[self pluginSymbol:item[@"icon"]?:plugin.iconName]];
+   cfg.imagePadding=4;
+   cfg.preferredSymbolConfigurationForImage=[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightMedium];
+   cfg.contentInsets=NSDirectionalEdgeInsetsMake(5,10,5,10);
+   cfg.titleTextAttributesTransformer=^NSDictionary *(NSDictionary *a){NSMutableDictionary *v=[a mutableCopy];v[NSFontAttributeName]=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];return v;};
+   b.configuration=cfg;
+   b.layer.shadowColor=UIColor.blackColor.CGColor;b.layer.shadowOpacity=.06;b.layer.shadowRadius=6;b.layer.shadowOffset=CGSizeMake(0,2);
+   __weak typeof(self) weak=self;
+   [b addAction:[UIAction actionWithHandler:^(UIAction *a){[weak pluginCapsuleTapped:plugin item:item];}] forControlEvents:UIControlEventTouchUpInside];
+   [self.pluginCapsuleStack addArrangedSubview:b];
+  }
+  if(!self.pluginStripTap)for(NSDictionary *item in [plugin itemsForSurface:@"composer.strip"]){
+   self.pluginStripTap=@{@"plugin":plugin,@"item":item};
+   NSString *fixed=[self pluginLocalized:item[@"text"]];
+   if(fixed.length)self.pluginStripLabel.text=fixed;
+   NSDictionary *scope=[NSMutableDictionary new];
+   if(self.session[@"id"])scope[@"sessionId"]=self.session[@"id"];
+   __weak typeof(self) weak=self;
+   void (^cancel)(void)=[[DXDshPluginHost sharedHost] startStripForPlugin:plugin stripID:item[@"id"] scope:scope emit:^(NSDictionary *value){
+    NSString *t=[weak pluginLocalized:value[@"text"]];
+    if(t.length){weak.pluginStripLabel.text=t;[weak layoutPluginBar];}
+   }];
+   if(cancel)[self.pluginStripCancels addObject:cancel];
+   break;
+  }
+ }
+ [self layoutPluginBar];
+}
+- (void)layoutPluginBar {
+ BOOL hasCapsules=self.pluginCapsuleStack.arrangedSubviews.count>0;
+ BOOL hasStrip=self.pluginStripLabel.text.length>0;
+ self.pluginStripLabel.hidden=!hasStrip;
+ self.pluginCapsuleScroll.hidden=!hasCapsules;
+ self.pluginBar.hidden=!hasCapsules&&!hasStrip;
+ CGFloat want=(hasStrip?16:0)+(hasCapsules?32:0)+((hasStrip&&hasCapsules)?4:0);if(want>0)want+=4;
+ CGFloat delta=want-self.pluginBarInset;
+ if(fabs(delta)>.5){UIEdgeInsets inset=self.table.contentInset;inset.bottom+=delta;self.table.contentInset=inset;self.pluginBarInset=want;}
+}
+- (void)pluginStripTapped {
+ NSDictionary *tap=self.pluginStripTap;if(!tap)return;
+ DXDshPlugin *plugin=tap[@"plugin"];NSDictionary *item=tap[@"item"];
+ if(item[@"panel"]){[self pluginOpenPanel:plugin panelID:item[@"panel"]];return;}
+ [self pluginCapsuleTapped:plugin item:item];
+}
+- (void)pluginCapsuleTapped:(DXDshPlugin *)plugin item:(NSDictionary *)item {
+ if([item[@"effect"] isKindOfClass:NSDictionary.class]){[self pluginApplyEffects:@{@"effects":@[item[@"effect"]]} plugin:plugin];return;}
+ __weak typeof(self) weak=self;
+ [self pluginPrepareScope:plugin message:nil completion:^(NSDictionary *scope){
+  if(!scope)return;
+  [[DXDshPluginHost sharedHost] invokeOnForPlugin:plugin actionID:item[@"id"] surface:@"composer.actions" scope:scope onPending:^(NSString *label){[weak pluginShowToast:label persistent:YES];} completion:^(NSDictionary *effects){[weak pluginHideToast];[weak pluginApplyEffects:effects plugin:plugin];}];
+ }];
+}
+- (void)pluginMessageActionTapped:(DXDshPlugin *)plugin item:(NSDictionary *)item message:(NSDictionary *)message {
+ if([item[@"effect"] isKindOfClass:NSDictionary.class]){[self pluginApplyEffects:@{@"effects":@[item[@"effect"]]} plugin:plugin];return;}
+ __weak typeof(self) weak=self;
+ [self pluginPrepareScope:plugin message:message completion:^(NSDictionary *scope){
+  if(!scope)return;
+  [[DXDshPluginHost sharedHost] invokeOnForPlugin:plugin actionID:item[@"id"] surface:@"message.actions" scope:scope onPending:^(NSString *label){[weak pluginShowToast:label persistent:YES];} completion:^(NSDictionary *effects){[weak pluginHideToast];[weak pluginApplyEffects:effects plugin:plugin];}];
+ }];
+}
+- (void)pluginPrepareScope:(DXDshPlugin *)plugin message:(NSDictionary *)message completion:(void (^)(NSDictionary *))completion {
+ NSMutableDictionary *scope=[NSMutableDictionary new];
+ if(self.session[@"id"])scope[@"sessionId"]=self.session[@"id"];
+ if(message[@"messageID"])scope[@"messageId"]=message[@"messageID"];
+ DXDshPluginHost *host=[DXDshPluginHost sharedHost];
+ NSSet *wants=[plugin wants];
+ NSMutableArray *missing=[NSMutableArray new];
+ for(NSString *w in @[@"clipboard",@"draft",@"message"])if([wants containsObject:w]&&![host grantForPlugin:plugin want:w])[missing addObject:w];
+ if(!missing.count){[self pluginFillScope:scope plugin:plugin message:message];completion(scope);return;}
+ NSDictionary *names=@{@"clipboard":@"剪贴板",@"draft":@"输入框文字",@"message":@"这条回复"};
+ NSMutableArray *parts=[NSMutableArray new];
+ for(NSString *w in missing)[parts addObject:names[w]];
+ UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"允许读取" message:[NSString stringWithFormat:@"「%@」想读取%@，只在你点按它时读取。",plugin.localizedTitle?:plugin.name,[parts componentsJoinedByString:@"、"]] preferredStyle:UIAlertControllerStyleAlert];
+ __weak typeof(self) weak=self;
+ [alert addAction:[UIAlertAction actionWithTitle:@"允许" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){for(NSString *w in missing)[host setGrant:YES forPlugin:plugin want:w];[weak pluginFillScope:scope plugin:plugin message:message];completion(scope);}]];
+ [alert addAction:[UIAlertAction actionWithTitle:@"不允许" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){completion(nil);}]];
+ [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)pluginFillScope:(NSMutableDictionary *)scope plugin:(DXDshPlugin *)plugin message:(NSDictionary *)message {
+ NSSet *wants=[plugin wants];
+ if([wants containsObject:@"clipboard"])scope[@"clipboard"]=UIPasteboard.generalPasteboard.string?:@"";
+ if([wants containsObject:@"draft"])scope[@"draft"]=self.input.text?:@"";
+ if([wants containsObject:@"message"]&&message)scope[@"message"]=TFAIMessageVisibleText(message)?:@"";
+}
+- (void)pluginApplyEffects:(NSDictionary *)effects plugin:(DXDshPlugin *)plugin {
+ for(id entry in effects[@"effects"]){
+  NSDictionary *eff=[entry isKindOfClass:NSDictionary.class]?entry:nil;
+  if(!eff)continue;
+  NSString *type=eff[@"type"];
+  if([type isKindOfClass:NSString.class]){
+   if([type isEqual:@"insert"]&&[eff[@"text"] isKindOfClass:NSString.class])[self pluginApplyEffect:@{@"insert":eff[@"text"]}];
+   else if([type isEqual:@"toast"]&&[eff[@"text"] isKindOfClass:NSString.class])[self pluginApplyEffect:@{@"toast":eff[@"text"]}];
+   else if([type isEqual:@"copy"]&&[eff[@"text"] isKindOfClass:NSString.class])[self pluginApplyEffect:@{@"copy":eff[@"text"]}];
+   else if([type isEqual:@"link"]&&[eff[@"url"] isKindOfClass:NSString.class])[self pluginApplyEffect:@{@"link":eff[@"url"]}];
+   else if([type isEqual:@"open"]&&(eff[@"panel"]||eff[@"text"]))[self pluginOpenPanel:plugin panelID:eff[@"panel"]?:eff[@"text"]];
+   else if([type isEqual:@"command"])[self pluginApplyEffect:@{@"command":eff[@"text"]?:eff[@"command"]?:@""}];
+   continue;
+  }
+  [self pluginApplyEffect:eff];
+ }
+}
+- (void)pluginApplyEffect:(NSDictionary *)eff {
+ if([eff[@"insert"] isKindOfClass:NSString.class]){
+  NSString *text=[eff[@"insert"] substringToIndex:MIN([eff[@"insert"] length],2000)];
+  NSRange range=self.input.selectedRange;
+  if(range.location==NSNotFound||range.location>self.input.text.length)range=NSMakeRange(self.input.text.length,0);
+  self.input.text=[self.input.text stringByReplacingCharactersInRange:range withString:text];
+  self.input.selectedRange=NSMakeRange(range.location+text.length,0);
+  [self textViewDidChange:self.input];
+ }
+ if([eff[@"copy"] isKindOfClass:NSString.class])UIPasteboard.generalPasteboard.string=[eff[@"copy"] substringToIndex:MIN([eff[@"copy"] length],8000)];
+ if([eff[@"toast"] isKindOfClass:NSString.class])[self pluginShowToast:eff[@"toast"] persistent:NO];
+ if([eff[@"link"] isKindOfClass:NSString.class]){
+  NSURL *url=[NSURL URLWithString:eff[@"link"]];
+  if(url&&[url.scheme isEqual:@"https"]){
+   UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"打开链接" message:eff[@"link"] preferredStyle:UIAlertControllerStyleAlert];
+   [alert addAction:[UIAlertAction actionWithTitle:@"打开" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){[UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];}]];
+   [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+   [self presentViewController:alert animated:YES completion:nil];
+  }
+ }
+ if([eff[@"command"] isKindOfClass:NSString.class])[self pluginShowToast:[NSString stringWithFormat:@"Dylix 暂不支持命令 /%@",eff[@"command"]] persistent:NO];
+}
+- (void)pluginOpenPanel:(DXDshPlugin *)plugin panelID:(NSString *)panelID {
+ NSDictionary *item=[plugin panelItemForID:panelID];
+ if(!item){[self pluginShowToast:@"插件没有这个面板" persistent:NO];return;}
+ NSMutableDictionary *scope=[NSMutableDictionary new];
+ if(self.session[@"id"])scope[@"sessionId"]=self.session[@"id"];
+ __weak typeof(self) weak=self;
+ UIViewController *panel=DXDshPanelController(plugin,item,scope,^(NSDictionary *effects){[weak pluginApplyEffects:effects plugin:plugin];});
+ [self.navigationController pushViewController:panel animated:YES];
+}
+- (void)pluginShowToast:(NSString *)text persistent:(BOOL)persistent {
+ [self pluginHideToast];
+ if(!text.length)return;
+ UILabel *label=[UILabel new];
+ label.text=text;label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];label.textColor=UIColor.whiteColor;label.backgroundColor=[[UIColor blackColor] colorWithAlphaComponent:.82];label.textAlignment=NSTextAlignmentCenter;label.numberOfLines=2;label.layer.cornerRadius=16;label.clipsToBounds=YES;label.translatesAutoresizingMaskIntoConstraints=NO;
+ self.pluginToastLabel=label;
+ [self.view addSubview:label];
+ [NSLayoutConstraint activateConstraints:@[[label.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],[label.bottomAnchor constraintEqualToAnchor:self.pluginBar.topAnchor constant:-10],[label.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-48],[label.heightAnchor constraintGreaterThanOrEqualToConstant:32]]];
+ label.alpha=0;
+ [UIView animateWithDuration:.18 animations:^{label.alpha=1;}];
+ if(!persistent){__weak typeof(self) weak=self;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(weak.pluginToastLabel==label)[weak pluginHideToast];});}
+}
+- (void)pluginHideToast {
+ UILabel *label=self.pluginToastLabel;if(!label)return;
+ self.pluginToastLabel=nil;
+ [UIView animateWithDuration:.18 animations:^{label.alpha=0;} completion:^(BOOL done){[label removeFromSuperview];}];
+}
 @end
 UIViewController *TFAIChatController(NSString *root,NSString *projectID,id<TFAIRuntime> runtime,void(^openFile)(NSString *,NSUInteger)){TFAIChat *v=[TFAIChat new];v.root=root;v.projectID=projectID;v.runtime=runtime;v.openFile=openFile;return v;}
 void TFAIAddContext(UIViewController *controller,NSString *text,NSString *title){if([controller isKindOfClass:TFAIChat.class])[(TFAIChat *)controller addContextText:text title:title];}
