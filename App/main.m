@@ -19,6 +19,7 @@
 #import "DebPackage.h"
 #import "PackageLinking.h"
 #import "DylibSignature.h"
+#import "AppPackage.h"
 #import "DXTheme.h"
 #import "OutputNaming.h"
 #import "ArchiveImport.h"
@@ -679,11 +680,13 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         BOOL hasControl = [NSFileManager.defaultManager fileExistsAtPath:controlPath];
         BOOL customMetadata = hasControl || projectPlists.count > 0;
         NSString *tweakName = [config[@"productName"] isKindOfClass:NSString.class] ? config[@"productName"] : [config[@"name"] isKindOfClass:NSString.class] ? config[@"name"] : projectPlists.count == 1 ? [projectPlists.firstObject stringByDeletingPathExtension] : @"MobileTweak";
+        BOOL isApp = [config[@"productType"] isEqual:@"application"];
         NSString *packageControl=[NSString stringWithContentsOfFile:controlPath encoding:NSUTF8StringEncoding error:nil];
         NSArray *packageSchemes=config[@"packageSchemes"];BOOL multipleSchemes=[config[@"package"] boolValue]&&packageSchemes.count>1;NSString *packageScheme=TMCPackageScheme(config,packageControl);NSString *cpu=[config[@"cpuArchitecture"] isEqual:@"arm64e"]?@"arm64e":@"arm64";
         NSDictionary *namingContext=TMCOutputContext(projectDirectory,tweakName,[NSDate dateWithTimeIntervalSince1970:startedAt]);
         NSError *namingError=nil;NSString *dylibName=TMCOutputFilename(dylibPattern,@"dylib",namingContext,&namingError);NSString *debName=[config[@"package"] boolValue]?TMCOutputFilename(debPattern,@"deb",namingContext,&namingError):@"unused.deb";
         if(multipleSchemes&&[config[@"package"] boolValue]){debName=TMCVariantOutputFilename(debPattern,@"deb",namingContext,packageSchemes,packageScheme,&namingError);}
+        if(isApp){dylibName=tweakName;debName=@"unused.deb";}
         if(!dylibName||!debName){
             TMCLog(log,"output naming error: %s\n",namingError.localizedDescription.UTF8String);TMCLog(log,"BUILD FAILED — output naming; duration=%.2fs\n",NSProcessInfo.processInfo.systemUptime-startedUptime);fflush(log);fclose(input);fclose(log);
             NSDictionary *failure=@{@"execution":@"embedded iOS frameworks",@"success":@NO,@"commands":@[],@"outputNamingError":namingError.localizedDescription?:@"文件名模板有误",@"startedAt":@(startedAt),@"finishedAt":@(NSDate.date.timeIntervalSince1970),@"durationSeconds":@(NSProcessInfo.processInfo.systemUptime-startedUptime)};
@@ -738,8 +741,8 @@ extern UIViewController *TMCStorageBackup258Regression(void);
             [objects addObject:object];
             [compileSources addObject:[originalSources[index] substringFromIndex:projectDirectory.length+1]];
         }
-        NSMutableArray *link = [@[@"ld64.lld", @"-dylib", @"-arch", cpu, @"-platform_version", @"ios", minimum, sdkVersion, @"-syslibroot", sdk, @"-lSystem", @"-lobjc", @"-lc++", @"-framework", @"Foundation", @"-framework", @"UIKit", @"-F", vendorFrameworks, @"-rpath", [packageScheme isEqual:@"rootless"]?@"/var/jb/Library/Frameworks":[packageScheme isEqual:@"roothide"]?@"@loader_path/.jbroot/Library/Frameworks":@"/Library/Frameworks", @"-undefined", @"dynamic_lookup", @"-install_name", [NSString stringWithFormat:[packageScheme isEqual:@"roothide"]?@"@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/%@.dylib":@"@rpath/%@.dylib", tweakName]] mutableCopy];
-        link = [TMCPackageLinkArguments(link, packageScheme, vendorFrameworks, tweakName) mutableCopy];
+        NSMutableArray *link = isApp ? [@[@"ld64.lld", @"-arch", cpu, @"-platform_version", @"ios", minimum, sdkVersion, @"-syslibroot", sdk, @"-lSystem", @"-lobjc", @"-lc++", @"-framework", @"Foundation", @"-framework", @"UIKit", @"-F", vendorFrameworks, @"-pie", @"-e", @"_main"] mutableCopy] : [@[@"ld64.lld", @"-dylib", @"-arch", cpu, @"-platform_version", @"ios", minimum, sdkVersion, @"-syslibroot", sdk, @"-lSystem", @"-lobjc", @"-lc++", @"-framework", @"Foundation", @"-framework", @"UIKit", @"-F", vendorFrameworks, @"-rpath", [packageScheme isEqual:@"rootless"]?@"/var/jb/Library/Frameworks":[packageScheme isEqual:@"roothide"]?@"@loader_path/.jbroot/Library/Frameworks":@"/Library/Frameworks", @"-undefined", @"dynamic_lookup", @"-install_name", [NSString stringWithFormat:[packageScheme isEqual:@"roothide"]?@"@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/%@.dylib":@"@rpath/%@.dylib", tweakName]] mutableCopy];
+        if (!isApp) link = [TMCPackageLinkArguments(link, packageScheme, vendorFrameworks, tweakName) mutableCopy];
         for (NSString *framework in config[@"frameworks"]) [link addObjectsFromArray:@[@"-framework", framework]];
         for (NSString *library in config[@"libraries"]) [link addObject:[@"-l" stringByAppendingString:library]];
         [link addObjectsFromArray:objects];
@@ -790,9 +793,18 @@ extern UIViewController *TMCStorageBackup258Regression(void);
                 report[name] = @{@"bytes": @(data.length), @"magic": @(header.magic), @"cputype": @(header.cputype), @"cpusubtype":@(header.cpusubtype), @"filetype": @(header.filetype)};
             }
         }
-        BOOL shouldPackage=[config[@"package"] boolValue];
+        BOOL shouldPackage=!isApp&&[config[@"package"] boolValue];
         NSMutableArray *namedArtifacts=[NSMutableArray new],*packages=[NSMutableArray new],*variantReports=[NSMutableArray new];
-        if(toolSuccess&&!shouldPackage){report[@"success"]=@YES;report[@"packageSkipped"]=@"Dynamic library build requested";[namedArtifacts addObject:dylibName];}
+        if(toolSuccess&&!shouldPackage&&!isApp){report[@"success"]=@YES;report[@"packageSkipped"]=@"Dynamic library build requested";[namedArtifacts addObject:dylibName];}
+        if(toolSuccess&&isApp){
+            NSError *appError=nil;
+            NSString *ipaPattern=config[@"outputPattern-ipa"]?:TMCDefaultOutputPattern(@"ipa");
+            NSString *ipaName=TMCOutputFilename(ipaPattern,@"ipa",namingContext,&appError);
+            NSString *appDirectory=[build stringByAppendingPathComponent:[tweakName stringByAppendingPathExtension:@"app"]];
+            BOOL appOK=ipaName&&TMCAssembleAppBundle([build stringByAppendingPathComponent:dylibName],appDirectory,projectDirectory,config,tweakName,minimum,&appError)&&TMCPackageIPA(appDirectory,[build stringByAppendingPathComponent:ipaName],&appError);
+            if(appOK){report[@"success"]=@YES;report[@"productType"]=@"application";report[@"appBundle"]=appDirectory.lastPathComponent;report[@"ipa"]=ipaName;[namedArtifacts addObject:ipaName];TMCLog(log,"IPA generated: %s\n",ipaName.UTF8String);}
+            else{report[@"success"]=@NO;report[@"packageError"]=appError.localizedDescription?:@"IPA 打包失败";TMCLog(log,"IPA 打包失败：%s\n",report[@"packageError"].UTF8String);}
+        }
         if(toolSuccess&&shouldPackage){BOOL allPassed=YES;
           for(NSString *scheme in packageSchemes){
             if(self.cancelRequested){allPassed=NO;break;}
@@ -837,7 +849,7 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         TMCLog(log,"运行验证：尚未在宿主中验证；构建通过不代表运行无误。\n");
         BOOL exportDylib=[config[@"exportDylib"] boolValue];report[@"exportDylib"]=@(exportDylib);
         if(!exportDylib&&shouldPackage&&[report[@"success"] boolValue]){for(NSString *name in [namedArtifacts copy])if([name.pathExtension isEqual:@"dylib"]){[NSFileManager.defaultManager removeItemAtPath:[build stringByAppendingPathComponent:name] error:nil];[namedArtifacts removeObject:name];}TMCLog(log,"仅导出 DEB：动态库已包含在安装包中。\n");}
-        if(!exportDylib&&!shouldPackage){report[@"success"]=@NO;report[@"packageError"]=@"请在构建设置至少勾选 dylib 或 deb。";for(NSString *name in [namedArtifacts copy]){[NSFileManager.defaultManager removeItemAtPath:[build stringByAppendingPathComponent:name] error:nil];}[namedArtifacts removeAllObjects];}
+        if(!isApp&&!exportDylib&&!shouldPackage){report[@"success"]=@NO;report[@"packageError"]=@"请在构建设置至少勾选 dylib 或 deb。";for(NSString *name in [namedArtifacts copy]){[NSFileManager.defaultManager removeItemAtPath:[build stringByAppendingPathComponent:name] error:nil];}[namedArtifacts removeAllObjects];}
         report[@"namedArtifacts"]=namedArtifacts;
         report[@"startedAt"]=@(startedAt);
         report[@"finishedAt"]=@(NSDate.date.timeIntervalSince1970);
