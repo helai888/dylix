@@ -803,7 +803,7 @@ extern UIViewController *TMCStorageBackup258Regression(void);
             NSString *appDirectory=[build stringByAppendingPathComponent:[tweakName stringByAppendingPathExtension:@"app"]];
             BOOL appOK=ipaName&&TMCAssembleAppBundle([build stringByAppendingPathComponent:dylibName],appDirectory,projectDirectory,config,tweakName,minimum,&appError)&&TMCPackageIPA(appDirectory,[build stringByAppendingPathComponent:ipaName],&appError);
             if(appOK){report[@"success"]=@YES;report[@"productType"]=@"application";report[@"appBundle"]=appDirectory.lastPathComponent;report[@"ipa"]=ipaName;[namedArtifacts addObject:ipaName];TMCLog(log,"IPA generated: %s\n",ipaName.UTF8String);}
-            else{report[@"success"]=@NO;report[@"packageError"]=appError.localizedDescription?:@"IPA 打包失败";TMCLog(log,"IPA 打包失败：%s\n",report[@"packageError"].UTF8String);}
+            else{report[@"success"]=@NO;report[@"packageError"]=appError.localizedDescription?:@"IPA 打包失败";TMCLog(log,"IPA 打包失败：%s\n",[report[@"packageError"] UTF8String]);}
         }
         if(toolSuccess&&shouldPackage){BOOL allPassed=YES;
           for(NSString *scheme in packageSchemes){
