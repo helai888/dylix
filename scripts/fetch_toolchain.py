@@ -7,6 +7,19 @@ p.add_argument('--archive', type=pathlib.Path, help='Use a previously downloaded
 args = p.parse_args()
 lock = json.loads((ROOT / 'dependencies.lock.json').read_text())
 asset = lock['asset']
+
+def installed_and_valid():
+    for relative, expected in lock['files'].items():
+        path = ROOT / relative
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            return False
+    return True
+
+# A complete source archive ships Vendor/*.xcframework already; do not hit the
+# network just to re-verify it. Mismatched or partial trees still re-download.
+if args.archive is None and installed_and_valid():
+    print('Toolchain already installed and matches dependencies.lock.json')
+    raise SystemExit(0)
 with tempfile.TemporaryDirectory(prefix='dylix-toolchain-') as tmp:
     tmp = pathlib.Path(tmp)
     archive = args.archive or tmp / 'toolchain.tar.gz'
