@@ -14,6 +14,8 @@
 #import "AI/Sandbox/TFAIISHRuntime.h"
 #import "Remote/DXRemoteService.h"
 #import "SDKResources.h"
+#import "SwiftToolchain.h"
+#import "SwiftBuild.h"
 #import "AI/ClassDump/TFAIClassDump.h"
 #import "AI/Attachments/TFAIArtifactInspection.h"
 #import "ProjectTrash.h"
@@ -70,20 +72,21 @@ static NSString *ValidateProjectOptions(NSString *root, BOOL checkSources) {
     if (![NSFileManager.defaultManager fileExistsAtPath:manifest]) return nil;
     NSError *error=nil; id c=[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:manifest] ?: [NSData data] options:0 error:&error];
     if (![c isKindOfClass:NSDictionary.class]) return error.localizedDescription ?: @"MobileCompiler.json 应为 JSON 对象";
-    for (NSString *key in @[@"packageSchemes",@"sources",@"includeDirectories",@"defines",@"warningFlags",@"frameworks",@"libraries",@"forcedIncludes"]) {
+    for (NSString *key in @[@"packageSchemes",@"sources",@"includeDirectories",@"defines",@"warningFlags",@"frameworks",@"libraries",@"forcedIncludes",@"swiftFlags"]) {
         id value=c[key]; if (!value) continue;
         if (![value isKindOfClass:NSArray.class]) return [key stringByAppendingString:@" 应为数组"];
         for (id item in value) if (![item isKindOfClass:NSString.class]) return [key stringByAppendingString:@" 只能包含字符串"];
     }
-    for (NSString *key in @[@"name",@"productName",@"prefixHeader",@"optimization",@"logosGenerator",@"sdkVersion",@"deploymentTarget",@"cxxStandard",@"cStandard",@"outputPattern-deb",@"outputPattern-dylib"]) if(c[key] && ![c[key] isKindOfClass:NSString.class]) return [key stringByAppendingString:@" 应为字符串"];
+    for (NSString *key in @[@"name",@"productName",@"prefixHeader",@"optimization",@"logosGenerator",@"sdkVersion",@"deploymentTarget",@"cxxStandard",@"cStandard",@"outputPattern-deb",@"outputPattern-dylib",@"swiftVersion",@"swiftModuleName",@"swiftBridgingHeader"]) if(c[key] && ![c[key] isKindOfClass:NSString.class]) return [key stringByAppendingString:@" 应为字符串"];
     if(c[@"packageSchemes"]&&![c[@"packageSchemes"] count])return @"packageSchemes 至少选择一项";
     for(NSString *scheme in c[@"packageSchemes"])if(![@[@"rootless",@"rootful",@"roothide"] containsObject:scheme])return @"包类型无效";
     if(c[@"name"] && !NameOK(c[@"name"])) return @"项目名称不应包含路径字符";
+    if(c[@"swiftVersion"] && ![@[@"5",@"6"] containsObject:c[@"swiftVersion"]]) return @"Swift 语言版本只支持 5 或 6";
     for (NSString *key in @[@"package",@"exportDylib",@"collectErrors",@"objcArc"]) if(c[key] && ![c[key] isKindOfClass:NSNumber.class]) return [key stringByAppendingString:@" 应为布尔值"];
     if(checkSources)for (NSString *f in c[@"sources"]) {
         NSString *path=Child(root,f); BOOL dir=NO;
         if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&dir] || dir) return [@"源码路径不存在或超出工程：" stringByAppendingString:f];
-        if (![@[@"x",@"m",@"mm",@"xm",@"c",@"cpp"] containsObject:f.pathExtension.lowercaseString]) return [@"尚未支持的源码类型：" stringByAppendingString:f];
+        if (![@[@"x",@"m",@"mm",@"xm",@"c",@"cpp",@"swift"] containsObject:f.pathExtension.lowercaseString]) return [@"尚未支持的源码类型：" stringByAppendingString:f];
     }
     return nil;
 }
@@ -215,7 +218,7 @@ static void RenderBuildLog(UITextView *view, NSString *value, BOOL tail) {
 
 
 // Shared global defaults / per-project overrides. Legacy explicit project values remain overrides.
-@interface StudioBuildPreferences : UITableViewController
+@interface StudioBuildPreferences : UITableViewController <UIDocumentPickerDelegate>
 @property NSString *root;
 @property BOOL exportDylib;
 @property BOOL exportDeb;
@@ -233,10 +236,10 @@ static void RenderBuildLog(UITextView *view, NSString *value, BOOL tail) {
 - (void)viewDidLoad{[super viewDidLoad];self.settingCells=[NSMutableDictionary new];ApplyTheme(self);self.title=self.root?@"项目构建设置":@"默认构建设置";self.previewDate=NSDate.date;self.original=self.root?Config(self.root):@{};NSDictionary *effective=TMCEffectiveBuildOptions(self.original,NSUserDefaults.standardUserDefaults);self.exportDeb=[effective[@"package"] boolValue];self.exportDylib=[effective[@"exportDylib"] boolValue];self.inheritOutput=self.root&&!self.original[@"package"]&&!self.original[@"exportDylib"];self.inheritSchemes=self.root&&!self.original[@"packageSchemes"]&&!self.original[@"packageScheme"];
  NSMutableArray *toggles=[NSMutableArray new];for(NSString *scheme in @[@"rootless",@"rootful",@"roothide"]){UISwitch *toggle=[UISwitch new];toggle.accessibilityLabel=[@"构建包类型 " stringByAppendingString:scheme];toggle.on=self.exportDeb&&[effective[@"packageSchemes"] containsObject:scheme];toggle.enabled=self.exportDeb;[toggle addTarget:self action:@selector(schemeChanged) forControlEvents:UIControlEventValueChanged];[toggles addObject:toggle];}self.schemeSwitches=toggles;
  NSMutableArray *fields=[NSMutableArray new],*previews=[NSMutableArray new];for(NSString *ext in @[@"deb",@"dylib"]){UITextField *field=[UITextField new];NSString *key=[@"outputPattern-" stringByAppendingString:ext];field.accessibilityLabel=[ext stringByAppendingString:@" 产物昵称或文件名模板"];field.text=self.root?self.original[key]:effective[key];if([ext isEqual:@"deb"]&&[field.text isEqual:@"{name}_{version}_{architecture}"])field.text=TMCDefaultOutputPattern(ext);field.placeholder=self.root?[@"跟随全局：" stringByAppendingString:TMCEffectiveBuildOptions(@{},NSUserDefaults.standardUserDefaults)[key]]:TMCDefaultOutputPattern(ext);field.font=[UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];field.autocapitalizationType=UITextAutocapitalizationTypeNone;field.autocorrectionType=UITextAutocorrectionTypeNo;field.clearButtonMode=UITextFieldViewModeWhileEditing;[field addTarget:self action:@selector(updatePreviews) forControlEvents:UIControlEventEditingChanged];[fields addObject:field];UILabel *preview=Label(@"",11,NO);preview.numberOfLines=0;[previews addObject:preview];}self.patterns=fields;self.previews=previews;[self updatePreviews];self.acceptedState=[self preferenceState];}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table{return 4;}
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section{return section==0?3:section==1?(self.root?3:2):section==2?(self.root?4:3):section==3?2:2;}
-- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section{return @[@"SDK 与兼容系统",@"构建产物",@"DEB 类型 · 可多选",@"自定义产物昵称 / 文件名模板"][section];}
-- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section{if(section==0)return @"SDK 决定可使用的接口；最低系统版本决定产物运行要求。选择后自动保存。新 API 请用 @available 判断。最低支持 iOS 15.0；SDK 26 的 C++ 使用 Clang 14 兼容标准库头文件。";return section==1?@"dylib 是可单独导出的动态库；deb 是包含动态库的安装包。至少选择一项。":section==2?@"开启 deb 后启用包类型，首次开启默认无根。可同时构建多种包。":section==3?(self.root?@"留空跟随全局。预览使用本项目元数据和本次打开设置的时间。支持 {name}、{product}、{version}、{platform}（iphoneos）、{packageArch}（arm / arm64 / arm64e）、{scheme}（rootless / rootful / roothide）、{arch}（CPU）、{date}、{time}、{package}、{author}。{architecture} 保留兼容旧模板。自动添加扩展名；DEB 重名时追加编号；独立 dylib 仅导出一个（首个所选包类型）。":@"预览使用示例项目“我的插件 / MyTweak / 1.2.3”。支持 {name}、{product}、{version}、{platform}（iphoneos）、{packageArch}（arm / arm64 / arm64e）、{scheme}（rootless / rootful / roothide）、{arch}（CPU）、{date}、{time}、{package}、{author}。{architecture} 保留兼容旧模板。自动添加扩展名；DEB 重名时追加编号；独立 dylib 仅导出一个（首个所选包类型）。"):nil;}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table{return 5;}
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section{return section==0?3:section==1?(self.root?3:2):section==2?(self.root?4:3):section==3?2:(self.root?3:2);}
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section{return @[@"SDK 与兼容系统",@"构建产物",@"DEB 类型 · 可多选",@"自定义产物昵称 / 文件名模板",@"Swift 编译"][section];}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section{if(section==0)return @"SDK 决定可使用的接口；最低系统版本决定产物运行要求。选择后自动保存。新 API 请用 @available 判断。最低支持 iOS 15.0；SDK 26 的 C++ 使用 Clang 14 兼容标准库头文件。";return section==1?@"dylib 是可单独导出的动态库；deb 是包含动态库的安装包。至少选择一项。":section==2?@"开启 deb 后启用包类型，首次开启默认无根。可同时构建多种包。":section==3?(self.root?@"留空跟随全局。预览使用本项目元数据和本次打开设置的时间。支持 {name}、{product}、{version}、{platform}（iphoneos）、{packageArch}（arm / arm64 / arm64e）、{scheme}（rootless / rootful / roothide）、{arch}（CPU）、{date}、{time}、{package}、{author}。{architecture} 保留兼容旧模板。自动添加扩展名；DEB 重名时追加编号；独立 dylib 仅导出一个（首个所选包类型）。":@"预览使用示例项目“我的插件 / MyTweak / 1.2.3”。支持 {name}、{product}、{version}、{platform}（iphoneos）、{packageArch}（arm / arm64 / arm64e）、{scheme}（rootless / rootful / roothide）、{arch}（CPU）、{date}、{time}、{package}、{author}。{architecture} 保留兼容旧模板。自动添加扩展名；DEB 重名时追加编号；独立 dylib 仅导出一个（首个所选包类型）。"):section==4?@"Swift 源码用 swiftc 前端逐个编译，再由同一个 LLD 链接；标准库模块与 libswiftCore 存根取自所选 iOS SDK。编译器必须以已签名的 swiftc.framework 随包注入或导入；未安装时构建会在编译前明确停止，不会悄悄跳过 Swift 文件。":nil;}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)index{UITableViewCell *cached=self.settingCells[index];if(cached)return cached;UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];self.settingCells[index]=cell;cell.textLabel.font=[UIFont systemFontOfSize:13];cell.detailTextLabel.numberOfLines=0;
  if(index.section==0){NSString *key=index.row==0?@"sdkVersion":index.row==1?@"deploymentTarget":@"cxxStandard";NSDictionary *config=self.root?Config(self.root):@{};NSError *error=nil;NSDictionary *effective=TMCSDKBuildSettings(config,NSUserDefaults.standardUserDefaults,&error);NSString *value=index.row==2?TMCEffectiveBuildOptions(config,NSUserDefaults.standardUserDefaults)[key]:effective[key];BOOL inherit=self.root&&!config[key];cell.textLabel.text=[NSString stringWithFormat:@"%@：%@%@",@[@"编译 SDK",@"最低系统",@"C++ 标准"][index.row],inherit?@"跟随全局 · ":@"",value?:@"配置有误"];if(index.row==0&&value&&![self sdkReady:value])cell.textLabel.text=[cell.textLabel.text stringByAppendingString:@"（未安装）"];cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;}
  if(index.section==1){if(self.root&&index.row==0){cell.textLabel.text=@"输出跟随全局";cell.accessoryType=self.inheritOutput?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;}else{NSUInteger row=index.row-(self.root?1:0);cell.textLabel.text=row?@"Debian 包 (.deb)":@"动态库 (.dylib)";UISwitch *toggle=[UISwitch new];toggle.on=row?self.exportDeb:self.exportDylib;toggle.tag=row;toggle.accessibilityLabel=cell.textLabel.text;[toggle addTarget:self action:@selector(outputChanged:) forControlEvents:UIControlEventValueChanged];[self installSwitch:toggle inCell:cell];cell.selectionStyle=UITableViewCellSelectionStyleNone;}}
@@ -251,6 +254,22 @@ static void RenderBuildLog(UITextView *view, NSString *value, BOOL tail) {
  UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[label,box,self.previews[index.row],hint]];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=9;stack.translatesAutoresizingMaskIntoConstraints=NO;[cell.contentView addSubview:stack];
  [NSLayoutConstraint activateConstraints:@[[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:14],[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-14]]];
  cell.selectionStyle=UITableViewCellSelectionStyleNone;cell.isAccessibilityElement=NO;
+ }
+
+ if(index.section==4){
+  NSDictionary *config=self.root?Config(self.root):@{};
+  NSString *swift=[config[@"swiftVersion"] isKindOfClass:NSString.class]?config[@"swiftVersion"]:([NSUserDefaults.standardUserDefaults stringForKey:@"StudioSwiftVersion"]?:@"5");
+  if(index.row==0){
+   TMCSwiftToolchain *toolchain=[TMCSwiftToolchain locateInBundle:NSBundle.mainBundle documents:TMCSwiftDocumentsDirectory()];
+   cell.textLabel.text=[@"编译器：" stringByAppendingString:TMCSwiftToolchainSummary(toolchain)];
+   cell.textLabel.numberOfLines=2;
+  }else if(index.row==1){
+   cell.textLabel.text=[NSString stringWithFormat:@"语言版本：Swift %@%@",swift,(self.root&&!config[@"swiftVersion"])?@"（跟随全局）":@""];
+  }else{
+   NSString *header=[config[@"swiftBridgingHeader"] isKindOfClass:NSString.class]?config[@"swiftBridgingHeader"]:@"未设置";
+   cell.textLabel.text=[@"桥接头文件：" stringByAppendingString:header];
+  }
+  cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
  }
 
  return cell;}
@@ -269,7 +288,7 @@ static void RenderBuildLog(UITextView *view, NSString *value, BOOL tail) {
  }
  [self updatePreviews];
 }
-- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index{[table deselectRowAtIndexPath:index animated:YES];if(index.section==0){if(index.row==2)[self editCxxStandard];else [self editSDKSetting:index.row];return;}if(index.section==3)return;if(index.section==1){if(self.root&&index.row==0){NSDictionary *global=TMCEffectiveBuildOptions(@{},NSUserDefaults.standardUserDefaults);self.exportDeb=[global[@"package"] boolValue];self.exportDylib=[global[@"exportDylib"] boolValue];self.inheritOutput=YES;NSArray *schemes=global[@"packageSchemes"];for(NSUInteger i=0;i<3;i++)self.schemeSwitches[i].on=self.exportDeb&&[schemes containsObject:@[@"rootless",@"rootful",@"roothide"][i]];}else{NSUInteger row=index.row-(self.root?1:0);self.inheritOutput=NO;if(row){self.exportDeb=!self.exportDeb;self.inheritSchemes=NO;for(NSUInteger i=0;i<3;i++)self.schemeSwitches[i].on=self.exportDeb&&i==0;}else self.exportDylib=!self.exportDylib;}[self refreshChoices];}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index{[table deselectRowAtIndexPath:index animated:YES];if(index.section==0){if(index.row==2)[self editCxxStandard];else [self editSDKSetting:index.row];return;}if(index.section==3)return;if(index.section==4){if(index.row==0)[self manageSwiftToolchain];else if(index.row==1)[self editSwiftVersion];else [self editSwiftBridgingHeader];return;}if(index.section==1){if(self.root&&index.row==0){NSDictionary *global=TMCEffectiveBuildOptions(@{},NSUserDefaults.standardUserDefaults);self.exportDeb=[global[@"package"] boolValue];self.exportDylib=[global[@"exportDylib"] boolValue];self.inheritOutput=YES;NSArray *schemes=global[@"packageSchemes"];for(NSUInteger i=0;i<3;i++)self.schemeSwitches[i].on=self.exportDeb&&[schemes containsObject:@[@"rootless",@"rootful",@"roothide"][i]];}else{NSUInteger row=index.row-(self.root?1:0);self.inheritOutput=NO;if(row){self.exportDeb=!self.exportDeb;self.inheritSchemes=NO;for(NSUInteger i=0;i<3;i++)self.schemeSwitches[i].on=self.exportDeb&&i==0;}else self.exportDylib=!self.exportDylib;}[self refreshChoices];}
  if(self.root&&index.section==2&&index.row==0&&self.exportDeb){self.inheritSchemes=YES;NSArray *defaults=TMCEffectiveBuildOptions(@{},NSUserDefaults.standardUserDefaults)[@"packageSchemes"];for(NSUInteger i=0;i<3;i++)self.schemeSwitches[i].on=[defaults containsObject:@[@"rootless",@"rootful",@"roothide"][i]];[self refreshChoices];}[self saveOrRestore];}
 - (BOOL)saveSDKValue:(NSString *)value key:(NSString *)key {
  if([key isEqual:@"sdkVersion"]&&value&&![self sdkReady:value]){[self showMissingSDK:value];return NO;}
@@ -281,6 +300,65 @@ static void RenderBuildLog(UITextView *view, NSString *value, BOOL tail) {
  if([key isEqual:@"cxxStandard"]&&value&&![@[@"c++98",@"gnu++98",@"c++11",@"gnu++11",@"c++14",@"gnu++14",@"c++17",@"gnu++17",@"c++20",@"gnu++20"] containsObject:value]){Message(self,@"C++ 标准无效",@"请选择列表中的标准。");return NO;}
  if(self.root){if(!JSONWrite(config,[self.root stringByAppendingPathComponent:@"MobileCompiler.json"],&error)){Message(self,@"保存失败",error.localizedDescription);return NO;}MarkSaved(self.root);}else [defaults setObject:value forKey:[key isEqual:@"sdkVersion"]?@"StudioSDKVersion":[key isEqual:@"deploymentTarget"]?@"StudioDeploymentTarget":@"StudioCxxStandard"];
  self.original=self.root?Config(self.root):@{};for(NSUInteger row=0;row<2;row++)[self.settingCells removeObjectForKey:[NSIndexPath indexPathForRow:row inSection:0]];[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];return YES;
+}
+- (void)reloadSwiftSection{
+ for(NSIndexPath *path in self.settingCells.allKeys)if(path.section==4)[self.settingCells removeObjectForKey:path];
+ [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4] withRowAnimation:UITableViewRowAnimationNone];
+}
+- (void)saveSwiftValue:(NSString *)value key:(NSString *)key{
+ TMCGitLease *lease __attribute__((objc_precise_lifetime))=[TMCGitLease tryWrite];
+ if(!lease){Message(self,@"Git 正在处理",@"请稍后修改构建设置。");return;}
+ NSError *error=nil;
+ if(self.root){
+  NSMutableDictionary *config=[(Config(self.root)?:@{}) mutableCopy];
+  if(value)config[key]=value;else[config removeObjectForKey:key];
+  if(!JSONWrite(config,[self.root stringByAppendingPathComponent:@"MobileCompiler.json"],&error)){Message(self,@"保存失败",error.localizedDescription);return;}
+  MarkSaved(self.root);
+ }else if([key isEqual:@"swiftVersion"]){
+  if(value)[NSUserDefaults.standardUserDefaults setObject:value forKey:@"StudioSwiftVersion"];else[NSUserDefaults.standardUserDefaults removeObjectForKey:@"StudioSwiftVersion"];
+ }else return;
+ self.original=self.root?Config(self.root):@{};
+ [self reloadSwiftSection];
+}
+- (void)editSwiftVersion{
+ NSDictionary *config=self.root?Config(self.root):@{};
+ NSString *current=[config[@"swiftVersion"] isKindOfClass:NSString.class]?config[@"swiftVersion"]:([NSUserDefaults.standardUserDefaults stringForKey:@"StudioSwiftVersion"]?:@"5");
+ UIAlertController *sheet=[UIAlertController alertControllerWithTitle:@"Swift 语言版本" message:[NSString stringWithFormat:@"当前：Swift %@。对应 swiftc 的 -swift-version；Swift 6 会启用严格并发检查。",current] preferredStyle:UIAlertControllerStyleActionSheet];
+ if(self.root)[sheet addAction:[UIAlertAction actionWithTitle:@"跟随全局" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self saveSwiftValue:nil key:@"swiftVersion"];}]];
+ for(NSString *version in @[@"5",@"6"])[sheet addAction:[UIAlertAction actionWithTitle:[@"Swift " stringByAppendingString:version] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self saveSwiftValue:version key:@"swiftVersion"];}]];
+ [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+ sheet.popoverPresentationController.sourceView=self.tableView;sheet.popoverPresentationController.sourceRect=[self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:4]];
+ [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)editSwiftBridgingHeader{
+ NSDictionary *config=self.root?Config(self.root):@{};
+ StudioValueEditor *editor=[StudioValueEditor new];editor.title=@"Swift 桥接头文件";
+ editor.value=[config[@"swiftBridgingHeader"] isKindOfClass:NSString.class]?config[@"swiftBridgingHeader"]:@"";
+ editor.helpText=@"相对工程根目录的 Objective-C 桥接头文件，例如 MyTweak-Bridging-Header.h。留空表示不使用；文件不存在时构建会明确报错。点完成后自动保存。";
+ __weak typeof(self) weak=self;editor.completion=^(NSString *value){NSString *trimmed=[value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];[weak saveSwiftValue:trimmed.length?trimmed:nil key:@"swiftBridgingHeader"];};
+ UINavigationController *nav=[[TMCNavigationController alloc] initWithRootViewController:editor];nav.modalPresentationStyle=UIModalPresentationPageSheet;nav.sheetPresentationController.detents=@[UISheetPresentationControllerDetent.mediumDetent,UISheetPresentationControllerDetent.largeDetent];nav.sheetPresentationController.prefersGrabberVisible=YES;[self presentViewController:nav animated:YES completion:nil];
+}
+- (void)manageSwiftToolchain{
+ TMCSwiftToolchain *toolchain=[TMCSwiftToolchain locateInBundle:NSBundle.mainBundle documents:TMCSwiftDocumentsDirectory()];
+ UIAlertController *sheet=[UIAlertController alertControllerWithTitle:@"Swift 编译器" message:[NSString stringWithFormat:@"当前：%@\n\n%@",TMCSwiftToolchainSummary(toolchain),[TMCSwiftToolchain installHint]] preferredStyle:UIAlertControllerStyleActionSheet];
+ __weak typeof(self) weak=self;
+ [sheet addAction:[UIAlertAction actionWithTitle:@"导入工具链（tar / zip）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[weak importSwiftToolchain];}]];
+ if(toolchain.isImported)[sheet addAction:[UIAlertAction actionWithTitle:@"移除已导入的工具链" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){NSError *error=nil;if(![TMCSwiftToolchain removeImportedToolchainInDocuments:TMCSwiftDocumentsDirectory() error:&error]){Message(weak,@"移除失败",error.localizedDescription?:@"请稍后重试");return;}[weak reloadSwiftSection];}]];
+ [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+ sheet.popoverPresentationController.sourceView=self.tableView;sheet.popoverPresentationController.sourceRect=[self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:4]];
+ [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)importSwiftToolchain{
+ UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+ picker.delegate=self;picker.allowsMultipleSelection=NO;
+ [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls{
+ NSURL *url=urls.firstObject;if(!url)return;
+ NSError *error=nil;TMCSwiftToolchain *toolchain=[TMCSwiftToolchain installArchiveAtURL:url documents:TMCSwiftDocumentsDirectory() error:&error];
+ if(!toolchain){Message(self,@"导入失败",error.localizedDescription?:@"工具链无法安装");return;}
+ [self reloadSwiftSection];
+ Message(self,@"Swift 编译器已导入",[NSString stringWithFormat:@"%@\n%@",TMCSwiftToolchainSummary(toolchain),toolchain.isUsable?@"现在可以构建 Swift 源码了。":@"压缩包里缺少 swiftc.framework，构建时仍会提示。"] );
 }
 - (BOOL)sdkReady:(NSString *)version{return TMCSDKIsInstalled(NSBundle.mainBundle,NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject,version);}
 - (void)showMissingSDK:(NSString *)version{UIAlertController *a=[UIAlertController alertControllerWithTitle:@"SDK 尚未安装" message:[NSString stringWithFormat:@"iOS %@ SDK 当前未安装，尚未更改构建配置。请先在“安装工具”下载并安装后再选择。",version] preferredStyle:UIAlertControllerStyleAlert];[a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];[a addAction:[UIAlertAction actionWithTitle:@"前往安装工具" style:UIAlertActionStyleDefault handler:^(id action){[self.navigationController pushViewController:TFAIISHToolsController(nil) animated:YES];}]];[self presentViewController:a animated:YES completion:nil];}
@@ -464,6 +542,7 @@ UIViewController *TMCStudioSettingsController(void){return [[StudioSettings allo
 static UIColor *FileColor(NSString *path) {
  NSString *ext=path.pathExtension.lowercaseString;
  if([@[@"m",@"mm"] containsObject:ext])return UIColor.systemBlueColor;
+ if([ext isEqual:@"swift"])return UIColor.systemOrangeColor;
  if([@[@"h",@"hpp"] containsObject:ext])return UIColor.systemTealColor;
  if([@[@"xm",@"x"] containsObject:ext])return UIColor.systemPurpleColor;
  if([@[@"c",@"cpp",@"cc"] containsObject:ext])return UIColor.systemIndigoColor;
@@ -473,7 +552,7 @@ static UIColor *FileColor(NSString *path) {
 }
 static NSString *FileSymbol(NSString *path) {
  NSString *ext=path.pathExtension.lowercaseString;
- if([@[@"m",@"mm",@"c",@"cpp",@"xm",@"h",@"hpp"] containsObject:ext])return @"chevron.left.forwardslash.chevron.right";
+ if([@[@"m",@"mm",@"c",@"cpp",@"xm",@"h",@"hpp",@"swift"] containsObject:ext])return @"chevron.left.forwardslash.chevron.right";
  if([@[@"json",@"plist",@"xml"] containsObject:ext])return @"slider.horizontal.3";
  return @"doc.text";
 }
@@ -1169,7 +1248,7 @@ static void OpenLinuxProjectTerminal(UIViewController *host,NSString *root){
  if(self.busy){Message(self,@"构建进行中",@"请在构建结束后查看和修复诊断。");return;}if(![self save])return;StudioDiagnostics *v=[[StudioDiagnostics alloc] initWithStyle:UITableViewStylePlain];v.root=self.root;__weak typeof(self) repairEditor=self;v.repairCompletion=^{StudioEditor *editor=repairEditor;editor.diagnosticsStamp=nil;editor.cachedDiagnostics=nil;editor.dirty=NO;if(editor.filename)[editor openFile:editor.filename];};v.items=[self diagnosticItems];v.logText=[NSString stringWithContentsOfFile:[self.engine.lastBuild stringByAppendingPathComponent:@"build.log"] encoding:NSUTF8StringEncoding error:nil];__weak typeof(self) w=self;v.selection=^(NSDictionary *d){[w jumpToDiagnostic:d];};[self.navigationController pushViewController:v animated:YES];
 }
 
-- (void)fileDialog:(BOOL)rename{if(self.busy){Message(self,@"构建进行中",@"请在构建完成后修改文件结构。");return;}UIAlertController *a=[UIAlertController alertControllerWithTitle:rename?@"重命名文件":@"新建文件" message:@"新建源码会加入编译列表；重命名会同步明确的配置路径。源码内 include 引用请自行检查。" preferredStyle:UIAlertControllerStyleAlert];[a addTextFieldWithConfigurationHandler:^(UITextField *f){f.text=rename?self.filename.lastPathComponent:@"Helper.m";f.autocorrectionType=UITextAutocorrectionTypeNo;f.autocapitalizationType=UITextAutocapitalizationTypeNone;}];[a addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){TMCGitLease *lease __attribute__((objc_precise_lifetime))=[TMCGitLease tryWrite];if(!lease){Message(self,@"Git 正在处理",@"请稍后修改文件。");return;}NSString *n=a.textFields.firstObject.text;if(!NameOK(n)){Message(self,@"名称有误",@"请使用单个文件名，避免斜线与特殊路径。");return;}NSString *relative=rename?[self.filename.stringByDeletingLastPathComponent stringByAppendingPathComponent:n]:n;NSString *dest=Child(self.root,relative);if(!dest||[NSFileManager.defaultManager fileExistsAtPath:dest]){Message(self,@"文件已存在",@"请选择其他名称。");return;}if(rename && [@[@"MobileCompiler.json",@"control"] containsObject:self.filename]){Message(self,@"固定配置名称",@"编译器依赖此文件名，请保留名称并编辑内容。");return;}NSError *e=nil;NSMutableDictionary *c=[Config(self.root) mutableCopy];NSMutableArray *sources=[c[@"sources"] isKindOfClass:NSArray.class]?[c[@"sources"] mutableCopy]:[NSMutableArray new];if(!c[@"sources"])for(NSString *existing in [NSFileManager.defaultManager contentsOfDirectoryAtPath:self.root error:nil])if([@[@"x",@"m",@"mm",@"xm",@"c",@"cpp"] containsObject:existing.pathExtension])[sources addObject:existing];BOOL ok=rename?ChangeProjectFile(self.root,self.filename,relative,&e):[@"" writeToFile:dest atomically:YES encoding:NSUTF8StringEncoding error:&e];if(!ok){Message(self,@"文件操作失败",e.localizedDescription);return;}if(!rename&&[@[@"x",@"m",@"mm",@"xm",@"c",@"cpp"] containsObject:n.pathExtension]){NSMutableDictionary *c=[Config(self.root) mutableCopy];NSMutableArray *sources=[c[@"sources"] mutableCopy]?:[NSMutableArray new];[sources addObject:relative];c[@"sources"]=sources;if(!JSONWrite(c,[self.root stringByAppendingPathComponent:@"MobileCompiler.json"],&e)){[NSFileManager.defaultManager removeItemAtPath:dest error:nil];Message(self,@"配置保存失败",e.localizedDescription);return;}}MarkSaved(self.root);if(rename)[self.opened removeObject:self.filename];[self openFile:relative];}]];[a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:a animated:YES completion:nil];}
+- (void)fileDialog:(BOOL)rename{if(self.busy){Message(self,@"构建进行中",@"请在构建完成后修改文件结构。");return;}UIAlertController *a=[UIAlertController alertControllerWithTitle:rename?@"重命名文件":@"新建文件" message:@"新建源码会加入编译列表；重命名会同步明确的配置路径。源码内 include 引用请自行检查。" preferredStyle:UIAlertControllerStyleAlert];[a addTextFieldWithConfigurationHandler:^(UITextField *f){f.text=rename?self.filename.lastPathComponent:@"Helper.m";f.autocorrectionType=UITextAutocorrectionTypeNo;f.autocapitalizationType=UITextAutocapitalizationTypeNone;}];[a addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){TMCGitLease *lease __attribute__((objc_precise_lifetime))=[TMCGitLease tryWrite];if(!lease){Message(self,@"Git 正在处理",@"请稍后修改文件。");return;}NSString *n=a.textFields.firstObject.text;if(!NameOK(n)){Message(self,@"名称有误",@"请使用单个文件名，避免斜线与特殊路径。");return;}NSString *relative=rename?[self.filename.stringByDeletingLastPathComponent stringByAppendingPathComponent:n]:n;NSString *dest=Child(self.root,relative);if(!dest||[NSFileManager.defaultManager fileExistsAtPath:dest]){Message(self,@"文件已存在",@"请选择其他名称。");return;}if(rename && [@[@"MobileCompiler.json",@"control"] containsObject:self.filename]){Message(self,@"固定配置名称",@"编译器依赖此文件名，请保留名称并编辑内容。");return;}NSError *e=nil;NSMutableDictionary *c=[Config(self.root) mutableCopy];NSMutableArray *sources=[c[@"sources"] isKindOfClass:NSArray.class]?[c[@"sources"] mutableCopy]:[NSMutableArray new];if(!c[@"sources"])for(NSString *existing in [NSFileManager.defaultManager contentsOfDirectoryAtPath:self.root error:nil])if([@[@"x",@"m",@"mm",@"xm",@"c",@"cpp",@"swift"] containsObject:existing.pathExtension])[sources addObject:existing];BOOL ok=rename?ChangeProjectFile(self.root,self.filename,relative,&e):[@"" writeToFile:dest atomically:YES encoding:NSUTF8StringEncoding error:&e];if(!ok){Message(self,@"文件操作失败",e.localizedDescription);return;}if(!rename&&[@[@"x",@"m",@"mm",@"xm",@"c",@"cpp",@"swift"] containsObject:n.pathExtension]){NSMutableDictionary *c=[Config(self.root) mutableCopy];NSMutableArray *sources=[c[@"sources"] mutableCopy]?:[NSMutableArray new];[sources addObject:relative];c[@"sources"]=sources;if(!JSONWrite(c,[self.root stringByAppendingPathComponent:@"MobileCompiler.json"],&e)){[NSFileManager.defaultManager removeItemAtPath:dest error:nil];Message(self,@"配置保存失败",e.localizedDescription);return;}}MarkSaved(self.root);if(rename)[self.opened removeObject:self.filename];[self openFile:relative];}]];[a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:a animated:YES completion:nil];}
 - (void)shareSource{if(![self save])return;NSString *p=Child(self.root,self.filename);if(!p)return;[self shareURLs:@[[NSURL fileURLWithPath:p]] from:self.navigationItem.rightBarButtonItems.lastObject];}
 - (void)shareURLs:(NSArray *)urls from:(UIBarButtonItem *)bar{if(!urls.count){Message(self,@"暂无产物",@"请先完成构建。");return;}UIActivityViewController *v=[[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];v.popoverPresentationController.barButtonItem=bar;if(!bar){v.popoverPresentationController.sourceView=self.view;v.popoverPresentationController.sourceRect=CGRectMake(self.view.bounds.size.width/2,self.view.bounds.size.height-80,1,1);}[self presentViewController:v animated:YES completion:nil];}
 - (void)shareBuild{if(!self.engine.lastBuild){Message(self,@"暂无产物",@"请先完成构建。");return;}NSMutableArray *urls=[NSMutableArray new];NSData *rd=[NSData dataWithContentsOfFile:[self.engine.lastBuild stringByAppendingPathComponent:@"report.json"]];NSDictionary *report=rd?[NSJSONSerialization JSONObjectWithData:rd options:0 error:nil]:nil;NSMutableArray *names=[@[@"report.json",@"build.log",@"symbols.json",@"provenance.json",@"filter.plist",@"control"] mutableCopy];NSArray *named=report[@"namedArtifacts"];if([named isKindOfClass:NSArray.class]&&named.count)[names addObjectsFromArray:named];else[names addObjectsFromArray:@[@"Smoke.dylib",@"MobileTweak.deb"]];for(NSString *f in names){NSString *p=[self.engine.lastBuild stringByAppendingPathComponent:f];if(p&&[NSFileManager.defaultManager fileExistsAtPath:p])[urls addObject:[NSURL fileURLWithPath:p]];}[self shareURLs:urls from:self.navigationItem.rightBarButtonItems.lastObject];}
