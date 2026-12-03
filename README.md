@@ -12,9 +12,9 @@ iPhone / iPad 本机构建 · AI 开发助手 · 项目与 Git · 二进制工�
 
 </div>
 
-当前版本：**1.1.4（284）**，配套 **FLEX 插件 1.0.3**。改进上下文与缓存、消息续接和任务补充，修复原会话关联项目，完善聊天展示，并使用 Xcode 自带 iOS 27.2 SDK 构建。
+当前版本：**1.1.5（285）**，配套 **FLEX 插件 1.0.3**。新增 Swift 源码编译：`.swift` 文件与 Objective-C / C 一起编译、一起链接，产物仍是 dylib 与 deb。
 
-[1.1.4 更新内容](docs/RELEASE_1.1.4.md) · [服务商与 Agent](docs/AGENT_EXTENSIONS.md) · [FLEX 联动](docs/FLEX_DYLIX_BRIDGE.md) · [连接传输](docs/CONNECTION_TRANSPORT.md)。
+[Swift 编译支持](docs/SWIFT_SUPPORT.md) · [1.1.4 更新内容](docs/RELEASE_1.1.4.md) · [服务商与 Agent](docs/AGENT_EXTENSIONS.md) · [FLEX 联动](docs/FLEX_DYLIX_BRIDGE.md) · [连接传输](docs/CONNECTION_TRANSPORT.md)。
 
 ## 这是什么
 
@@ -38,7 +38,7 @@ Build 160：在手机「设置 → 远程开发 → 局域网远程」开启 HTT
 
 ## 可以做什么
 
-- **本机构建**：Objective-C、Objective-C++、C、C++、Logos；dylib 与 deb；多种包布局与产物命名。
+- **本机构建**：Objective-C、Objective-C++、C、C++、Logos，以及 Swift（需导入 Swift 编译器）；dylib 与 deb；多种包布局与产物命名。
 - **项目与编辑**：模板创建、源码导入、文件浏览、语法着色、查找替换、项目配置、构建诊断及修改备份。
 - **AI 工作流**：多连接/多协议、流式 Markdown、代码块、思考与工具过程折叠、编辑重发、会话文件入口。
 - **普通会话也能开发**：列出、创建、克隆及选择项目，经目标确认后在原会话中继续编辑与构建。Git、下载、写入等操作遵循当前权限策略。
@@ -98,6 +98,12 @@ Build212 新增内嵌 iSH ARM64 内核、Alpine 文件系统、PTY 和离线 xte
 
 完整链路、复现命令和限制见 [iSH 集成说明](docs/ISH_SANDBOX_INTEGRATION.md)。Linux 终端不等于 iOS 宿主 Shell，不挂载原项目；插件构建继续使用已有审批和本机工具链。
 
+## Swift 编译
+
+Build 285 起支持 `.swift` 源码：工程里的 Swift 文件与 Objective-C / C 文件一起编译，再由同一个随包 LLD 链接，产物仍是 dylib 或 deb。Swift 前端（swiftc）不是 Clang 的一部分，需要以已签名的 `swiftc.framework` 随包注入，或在「项目构建设置 → Swift 编译」导入工具链；标准库模块与 `libswiftCore` 存根取自所选 iOS SDK，运行库由 iOS 12.2+ 系统提供。
+
+未安装编译器时构建会在编译前明确停止并说明原因，不会静默跳过 Swift 文件。逐文件前端编译、链接参数、配置键（`swiftVersion` / `swiftModuleName` / `swiftBridgingHeader` / `swiftFlags`）与已知限制见 [Swift 编译支持](docs/SWIFT_SUPPORT.md)。
+
 ## 构建与安装
 
 开发主机为 macOS + Xcode / Apple Command Line Tools，另需 Python 3、CMake、Rust stable、Meson、Ninja 和 LLVM ld.lld。
@@ -111,7 +117,7 @@ rustup target add aarch64-apple-ios x86_64-apple-ios
 python3 scripts/build.py --sdk-root LocalSDKs/iPhoneOS26.0.sdk
 ```
 
-输出 `build/Dylix-1.1.1-build225-unsigned.ipa`。安装前使用自己的证书/适用安装方式处理主 App、Share Extension 和嵌套 framework 签名。仓库不包含个人证书、描述文件或共享 API 密钥。
+输出 `build/Dylix-1.1.5-build285-opensource-unsigned.ipa`（用 `--identity` 真实签名时为 `-signed`）。安装前使用自己的证书/适用安装方式处理主 App、Share Extension 和嵌套 framework 签名。仓库不包含个人证书、描述文件或共享 API 密钥。
 
 设备版默认要求 SDK26+；旧 Xcode 可通过 `DYLIX_SDK_26_0` 指向完整 SDK26 目录，缺失时停止构建。
 
