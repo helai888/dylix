@@ -532,7 +532,7 @@ static void DiscardUnstartedTask(struct task *task){
 #if DYLIX_HAS_ISH
   NSFileManager *fm=NSFileManager.defaultManager;NSMutableArray *files=[NSMutableArray new];NSUInteger bytes=0,scanned=0,skipped=0;struct stat st;
   if(!root.length||![root isEqual:root.stringByStandardizingPath.stringByResolvingSymlinksInPath]||lstat(root.fileSystemRepresentation,&st)||!S_ISDIR(st.st_mode))error=ISHError(@"项目目录无效或包含符号链接");
-  NSSet *extensions=[NSSet setWithArray:@[@"m",@"mm",@"c",@"cpp",@"h",@"hpp",@"xm",@"x",@"xi",@"xmi",@"pch",@"json",@"plist",@"md",@"txt",@"mk"]];
+  NSSet *extensions=[NSSet setWithArray:@[@"m",@"mm",@"c",@"cpp",@"swift",@"h",@"hpp",@"xm",@"x",@"xi",@"xmi",@"pch",@"json",@"plist",@"md",@"txt",@"mk"]];
   NSDirectoryEnumerator *walk=error?nil:[fm enumeratorAtPath:root];
   for(NSString *relative in walk){if(++scanned>1000||relative.pathComponents.count>24){error=ISHError(@"项目副本枚举超过 1000 项或 24 层，请改用选定文件导入。");break;}
    NSString *name=relative.lastPathComponent,*path=[root stringByAppendingPathComponent:relative];
