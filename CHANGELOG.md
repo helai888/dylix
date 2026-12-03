@@ -1,3 +1,13 @@
+## 1.1.5 · Build 285 · Swift 编译
+
+1. 新增 `.swift` 源码支持：逐文件用 swiftc 前端编译，再由同一个内嵌 LLD 链接为 dylib / deb；对象文件沿用既有断点缓存。
+2. 新增 Swift 工具链管理：随包 `SwiftToolchain/` 或「项目构建设置 → Swift 编译」导入 tar / zip，安装后校验 `swiftc.framework` 布局并显示版本；未安装时构建在编译前停止并写明原因。
+3. 新增配置键 `swiftVersion`、`swiftModuleName`、`swiftBridgingHeader`、`swiftFlags`，项目校验、AI 提案工具与全局默认同步；压缩包导入与新建文件识别 `.swift`。
+4. 链接阶段补 Swift 运行库搜索路径与 `/usr/lib/swift` rpath，`report.json` 记录 `swiftToolchain`、`swiftModule`、`swiftSourceCount`。
+5. 新增 `docs/SWIFT_SUPPORT.md` 与 `tests/SwiftSupportTests.m`、`tests/SwiftSupportRun.py`：静态检查覆盖各入口，行为检查对照真实 swiftc 参数。
+
+仓库不包含 Swift 编译器本身；需要一个为 iOS ARM64 构建、导出 `main` 或 `swift_frontend_main` 的已签名框架。编译通过不代表插件在目标 App 内运行通过。
+
 ## 1.1.4 · Build284
 
 1. 优化上下文与缓存：保留稳定请求前缀，完善缓存用量统计和长会话上下文处理，减少重复读取与循环执行。
