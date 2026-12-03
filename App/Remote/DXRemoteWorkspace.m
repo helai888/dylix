@@ -88,7 +88,7 @@ static NSString *DXFileDigest(NSString *path,NSError **error){
  if(active>=8)return @{@"error":@"已有 8 个任务，请等待完成"};
  NSString *action=request[@"action"],*project=request[@"projectID"]?:@"";NSDictionary *args=request[@"arguments"]?:@{};
  if(![action isKindOfClass:NSString.class]||![project isKindOfClass:NSString.class]||![args isKindOfClass:NSDictionary.class])return @{@"error":@"操作参数错误"};
- for(NSString *key in @[@"path",@"destination",@"name",@"sha256",@"text",@"data",@"query",@"operation",@"message",@"sdkVersion",@"deploymentTarget",@"cxxStandard",@"symbolPolicy",@"sessionID",@"connectionID",@"model",@"reasoningEffort",@"mode",@"buildID",@"inputID",@"backupID",@"template"]){if(args[key]&&![args[key] isKindOfClass:NSString.class])return @{@"error":@"字段类型应为字符串"};}
+ for(NSString *key in @[@"path",@"destination",@"name",@"sha256",@"text",@"data",@"query",@"operation",@"message",@"sdkVersion",@"deploymentTarget",@"cxxStandard",@"swiftVersion",@"swiftBridgingHeader",@"swiftModuleName",@"symbolPolicy",@"sessionID",@"connectionID",@"model",@"reasoningEffort",@"mode",@"buildID",@"inputID",@"backupID",@"template"]){if(args[key]&&![args[key] isKindOfClass:NSString.class])return @{@"error":@"字段类型应为字符串"};}
  for(NSString *key in @[@"paths",@"build_ids"]){if(args[key]&&![args[key] isKindOfClass:NSArray.class])return @{@"error":@"字段类型应为数组"};}
  if([action isEqual:@"input_chunk"]&&(![args[@"offset"] isKindOfClass:NSNumber.class]||[args[@"offset"] doubleValue]<0||[args[@"offset"] doubleValue]>=(double)NSUIntegerMax||[args[@"offset"] doubleValue]!=(double)[args[@"offset"] unsignedIntegerValue]))return @{@"error":@"上传偏移需为有效的非负整数"};
  if(args[@"options"]&&![args[@"options"] isKindOfClass:NSDictionary.class])return @{@"error":@"分析选项应为对象"};
