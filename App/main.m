@@ -23,6 +23,8 @@
 #import "DXTheme.h"
 #import "OutputNaming.h"
 #import "ArchiveImport.h"
+#import "SwiftToolchain.h"
+#import "SwiftBuild.h"
 #import "SDKResources.h"
 #import "Incoming/TFIncoming.h"
 #import "GitAutomation.h"
@@ -95,8 +97,17 @@ static int runToolOutput(NSArray<NSString *> *arguments, FILE *input, FILE *log,
         return fixture&&fwrite(fixture.bytes,1,fixture.length,log)==fixture.length?0:74;
     }
 #endif
-    NSString *name = [arguments.firstObject isEqualToString:@"clang"] ? @"clang" : ([arguments.firstObject isEqualToString:@"perl"] ? @"perl" : @"lld");
+    NSString *name = [arguments.firstObject isEqualToString:@"clang"] ? @"clang" : ([arguments.firstObject isEqualToString:@"perl"] ? @"perl" : ([arguments.firstObject isEqualToString:@"swiftc"] ? @"swiftc" : @"lld"));
     NSString *path = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.framework/%@", name, name]];
+    // Swift 编译器既可随包注入，也可由用户导入到 Documents；两者都以框架形式 dlopen。
+    if ([name isEqualToString:@"swiftc"]) {
+        TMCSwiftToolchain *toolchain = [TMCSwiftToolchain locateInBundle:NSBundle.mainBundle documents:TMCSwiftDocumentsDirectory()];
+        if (!toolchain.isUsable) {
+            fprintf(errors, "Swift compiler unavailable: %s\n", TMCSwiftToolchainSummary(toolchain).UTF8String);
+            return 127;
+        }
+        path = toolchain.frameworkPath;
+    }
     void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!handle) { TMCLog(log, "%s\n", dlerror()); return 127; }
     ToolInvocation call = {.entry = dlsym(handle, "main"), .argc = (int)arguments.count, .input = input, .log = log, .errors = errors, .status = -999};
@@ -112,6 +123,24 @@ static int runToolOutput(NSArray<NSString *> *arguments, FILE *input, FILE *log,
         if (!call.macho || !outs || !errs) { fprintf(errors, "Missing reusable Mach-O linker entry\n"); return 127; }
         call.llvmOut = outs(); call.llvmErr = errs();
         fprintf(errors, "lld entry: macho::link (canExitEarly=false)\n");
+    }
+    if ([name isEqualToString:@"swiftc"]) {
+        // 入口符号随工具链构建方式不同：纯前端入口只吃前端参数，
+        // 命令行里的 -frontend 是驱动层开关，这里按实际入口去掉。
+        call.entry = dlsym(handle, "swift_frontend_main");
+        if (call.entry) {
+            NSMutableArray<NSString *> *frontendArguments = [NSMutableArray arrayWithObject:arguments.firstObject];
+            for (NSString *argument in [arguments subarrayWithRange:NSMakeRange(1, arguments.count - 1)]) {
+                if (![argument isEqualToString:@"-frontend"]) [frontendArguments addObject:argument];
+            }
+            arguments = frontendArguments;
+            fprintf(errors, "swift entry: frontend main (driver -frontend removed)\n");
+        } else {
+            call.entry = dlsym(handle, "swiftc_main");
+            if (!call.entry) call.entry = dlsym(handle, "main");
+            fprintf(errors, "swift entry: driver main\n");
+        }
+        if (!call.entry) { fprintf(errors, "Missing Swift compiler entry (swift_frontend_main / swiftc_main / main): %s\n", dlerror()); return 127; }
     }
     if (!call.entry) { fprintf(errors, "Missing compiler entry: %s\n", dlerror()); return 127; }
     call.argv = calloc(arguments.count + 1, sizeof(char *));
@@ -146,7 +175,7 @@ static NSArray<NSString *> *sourcePaths(NSString *root) {
     NSArray *names = [config[@"sources"] isKindOfClass:NSArray.class] ? config[@"sources"] : [[NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
     for (NSString *name in names) {
         NSString *path = projectPath(root, name);
-        if (!path || ![@[@"x", @"xm", @"m", @"mm", @"c", @"cpp"] containsObject:path.pathExtension.lowercaseString]) continue;
+        if (!path || ![@[@"x", @"xm", @"m", @"mm", @"c", @"cpp", @"swift"] containsObject:path.pathExtension.lowercaseString]) continue;
         BOOL directory = NO;
         if ([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory) [paths addObject:path];
     }
@@ -155,6 +184,27 @@ static NSArray<NSString *> *sourcePaths(NSString *root) {
 #import "CompilerController.h"
 #import "Studio.h"
 #import "GitUI.h"
+
+// 构建线程内的统一失败出口：写 report.json、关闭日志、回主线程恢复界面。
+static void TMCFailBuild(CompilerController *controller, NSString *build, FILE *input, FILE *log, NSDictionary *failure, NSString *message) {
+    NSMutableDictionary *report = failure ? [failure mutableCopy] : [NSMutableDictionary new];
+    report[@"success"] = @NO;
+    report[@"error"] = message;
+    report[@"finishedAt"] = @(NSDate.date.timeIntervalSince1970);
+    [[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil] writeToFile:[build stringByAppendingPathComponent:@"report.json"] atomically:YES];
+    TMCLog(log, "BUILD FAILED — %s\n", message.UTF8String);
+    fflush(log);
+    if (input) fclose(input);
+    if (log) fclose(log);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        controller.hasBuilt = NO; TMCBuildRunning = NO; TFScreenAwakeSet(@"build", NO);
+        controller.navigationItem.leftBarButtonItem.enabled = YES;
+        controller.navigationItem.rightBarButtonItem.enabled = YES;
+        ((UIBarButtonItem *)controller.toolbarItems.firstObject).enabled = YES;
+        controller.console.text = message;
+        if (controller.buildCompletion) controller.buildCompletion(NO);
+    });
+}
 
 // App-owned Documents needs no File Provider hand-off. Browse it directly.
 #if TARGET_OS_SIMULATOR
@@ -603,6 +653,16 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         TMCLog(log,"CACHE POLICY — %s\n",self.checkpointCacheDirectory?"clean rebuild; current project and conversation only":"manual build checkpoint policy");
         FILE *input = fopen("/dev/null", "r");
         if(!log||!input){if(log)fclose(log);if(input)fclose(input);NSDictionary *failure=@{@"success":@NO,@"commands":@[],@"packageError":@"创建构建日志失败，请检查可用存储空间"};[[NSJSONSerialization dataWithJSONObject:failure options:0 error:nil] writeToFile:[build stringByAppendingPathComponent:@"report.json"] atomically:YES];dispatch_async(dispatch_get_main_queue(),^{self.hasBuilt=NO;TMCBuildRunning=NO;TFScreenAwakeSet(@"build",NO);self.console.text=failure[@"packageError"];if(self.buildCompletion)self.buildCompletion(NO);});return;}
+        // Swift 源码先确认工具链，避免执行到一半才发现缺编译器。
+        NSMutableArray<NSString *> *swiftSources = [NSMutableArray array];
+        for (NSString *path in projectSources) if (TMCIsSwiftSource(path)) [swiftSources addObject:path];
+        TMCSwiftToolchain *swiftToolchain = swiftSources.count ? [TMCSwiftToolchain locateInBundle:NSBundle.mainBundle documents:TMCSwiftDocumentsDirectory()] : nil;
+        if (swiftSources.count) TMCLog(log, "Swift sources=%lu; toolchain=%s\n", (unsigned long)swiftSources.count, TMCSwiftToolchainSummary(swiftToolchain).UTF8String);
+        if (swiftSources.count && !swiftToolchain.isUsable) {
+            NSString *message = [NSString stringWithFormat:@"工程包含 %lu 个 Swift 源码，但当前 Swift 编译器%@。\n%@", (unsigned long)swiftSources.count, TMCSwiftToolchainSummary(swiftToolchain), [TMCSwiftToolchain installHint]];
+            TMCFailBuild(self, build, input, log, @{@"execution":@"embedded iOS frameworks", @"commands":@[], @"swiftToolchain":TMCSwiftToolchainSummary(swiftToolchain), @"swiftSourceCount":@(swiftSources.count), @"startedAt":@(startedAt)}, message);
+            return;
+        }
         initializeEnvironment();
         setenv("SYSROOT", NSBundle.mainBundle.bundlePath.fileSystemRepresentation, 1);
         NSString *perlLib = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Perl"];
@@ -696,6 +756,7 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         TMCLog(log,"metadata: %s; internal product: %s; output dylib: %s; output deb: %s\n",customMetadata?"project control/plist":"default test metadata (com.example.target)",tweakName.UTF8String,dylibName.UTF8String,debName.UTF8String);
         TMCLog(log,"package scheme=%s; CPU=%s; package enabled=%s\n",packageScheme.UTF8String,cpu.UTF8String,[config[@"package"] isEqual:@NO]?"no":"yes");
         NSMutableArray<NSArray<NSString *> *> *commands = [NSMutableArray array];
+        NSString *swiftModule = TMCSwiftModuleName(tweakName);
         NSMutableArray *objects = [NSMutableArray array];
         NSMutableArray *compileSources = [NSMutableArray array];
         for (NSUInteger index = 0; index < projectSources.count; index++) {
@@ -705,6 +766,19 @@ extern UIViewController *TMCStorageBackup258Regression(void);
             BOOL objc = [@[@"m", @"mm"] containsObject:ext];
             NSString *language = objc ? (cpp ? @"objective-c++" : @"objective-c") : (cpp ? @"c++" : @"c");
             NSString *object = [build stringByAppendingPathComponent:[NSString stringWithFormat:@"source-%03lu.o", (unsigned long)index]];
+            if (TMCIsSwiftSource(inputSource)) {
+                // Swift 走 swiftc 前端：一次编译一个主文件，链接仍由 ld64.lld 完成。
+                NSString *swiftFailure = nil;
+                NSArray<NSString *> *swiftArguments = TMCSwiftCompileArguments(swiftToolchain, sdk, cpu, minimum, swiftModule, inputSource, object, config, projectDirectory, &swiftFailure);
+                if (!swiftArguments) {
+                    TMCFailBuild(self, build, input, log, @{@"execution":@"embedded iOS frameworks", @"commands":@[], @"swiftSourceCount":@(swiftSources.count), @"startedAt":@(startedAt)}, swiftFailure ?: @"Swift 编译命令生成失败");
+                    return;
+                }
+                [commands addObject:swiftArguments];
+                [objects addObject:object];
+                [compileSources addObject:[originalSources[index] substringFromIndex:projectDirectory.length+1]];
+                continue;
+            }
             NSMutableArray *arguments = [@[@"clang", @"-cc1", @"-fdiagnostics-parseable-fixits", @"-triple",  [NSString stringWithFormat:@"%@-apple-ios%@",cpu,minimum], @"-emit-obj", @"-target-cpu", [cpu isEqual:@"arm64e"]?@"apple-a12":@"apple-a7", @"-target-feature", @"+neon", @"-target-feature", @"+fp-armv8", @"-target-abi", @"darwinpcs", @"-fgnuc-version=4.2.1", @"-mrelocation-model", @"pic", @"-pic-level", @"2", @"-fblocks", @"-isysroot", sdk, @"-internal-isystem", headers, @"-internal-isystem", [sdk stringByAppendingPathComponent:@"usr/include"], @"-I", include, @"-I", projectDirectory, @"-F", [sdk stringByAppendingPathComponent:@"System/Library/Frameworks"]] mutableCopy];
             // Direct cc1 calls bypass Darwin driver defaults. Without a frame
             // pointer, ARM64 EH falls back to DWARF FDEs that bundled LLD 14
@@ -745,6 +819,8 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         if (!isApp) link = [TMCPackageLinkArguments(link, packageScheme, vendorFrameworks, tweakName) mutableCopy];
         for (NSString *framework in config[@"frameworks"]) [link addObjectsFromArray:@[@"-framework", framework]];
         for (NSString *library in config[@"libraries"]) [link addObject:[@"-l" stringByAppendingString:library]];
+        // Swift 对象自带 autolink（-lswiftCore 等），这里只补运行库搜索路径与 rpath。
+        if (swiftSources.count) link = [TMCSwiftLinkArguments(link, swiftToolchain, sdk) mutableCopy];
         [link addObjectsFromArray:objects];
         [link addObjectsFromArray:@[@"-o", [build stringByAppendingPathComponent:dylibName]]];
         [commands addObject:link];
@@ -782,6 +858,7 @@ extern UIViewController *TMCStorageBackup258Regression(void);
         if(toolSuccess){NSString *outputPath=[build stringByAppendingPathComponent:dylibName];NSMutableData *outputData=[NSMutableData dataWithContentsOfFile:outputPath];if(outputData&&TMCFixDataConstReadOnly(outputData)&&[outputData writeToFile:outputPath atomically:YES])TMCLog(log,"__DATA_CONST SG_READ_ONLY fixed\n");}
         if(toolSuccess && !TMCValidateDylibSignature([NSData dataWithContentsOfFile:[build stringByAppendingPathComponent:dylibName]], &symbolError)) { toolSuccess=NO; TMCLog(log,"签名验证失败：%s\n",symbolError.localizedDescription.UTF8String); [NSFileManager.defaultManager removeItemAtPath:[build stringByAppendingPathComponent:dylibName] error:nil]; }
         NSMutableDictionary *report = [@{@"execution": @"embedded iOS frameworks", @"commands": results, @"logos":logosResults, @"sourceCount":@(projectSources.count), @"success":@NO, @"projectName":tweakName,@"packageScheme":packageScheme,@"cpuArchitecture":cpu,@"sdkVersion":sdkVersion,@"deploymentTarget":minimum} mutableCopy];
+        if(swiftSources.count){report[@"swiftToolchain"]=TMCSwiftToolchainSummary(swiftToolchain);report[@"swiftModule"]=swiftModule;report[@"swiftSourceCount"]=@(swiftSources.count);}
         report[@"signatureVerified"]=@(toolSuccess);
         report[@"cachePolicy"]=self.checkpointCacheDirectory?@"clean_current_project_current_session":@"manual";report[@"stripSymbols"]=@(stripSymbols);report[@"symbolProcessing"]=symbolProcessing;if(symbolError)report[@"packageError"]=symbolError.localizedDescription;
         NSMutableArray *artifacts = [NSMutableArray arrayWithObject:dylibName];
